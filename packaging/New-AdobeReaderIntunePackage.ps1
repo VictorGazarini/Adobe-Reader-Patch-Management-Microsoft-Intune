@@ -33,6 +33,16 @@ $ErrorActionPreference = 'Stop'
 $namePrefix = "Adobe Acrobat Reader Update"
 $nameSuffix = "($Arch)"
 
+# O modulo IntuneWin32App faz parse de datas no formato en-US (Test-AccessToken).
+# Em Windows pt-BR isso falha com "Parse com 3 argumentos". Forca en-US durante a execucao.
+$originalCulture   = [Threading.Thread]::CurrentThread.CurrentCulture
+$originalUICulture = [Threading.Thread]::CurrentThread.CurrentUICulture
+$enUS = [Globalization.CultureInfo]::GetCultureInfo("en-US")
+[Threading.Thread]::CurrentThread.CurrentCulture   = $enUS
+[Threading.Thread]::CurrentThread.CurrentUICulture = $enUS
+
+try {
+
 # --- 1) Ultima versao na Adobe ---
 $api    = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
 $latest = (Invoke-RestMethod -Uri $api -UseBasicParsing).products.reader[0].version   # ex: 25.001.20756
@@ -148,4 +158,9 @@ if ($CleanupOld -and $previousApps.Count -gt 1) {
         Write-Host "Removendo pacote antigo: $($old.displayName)"
         Remove-IntuneWin32App -ID $old.id
     }
+}
+
+} finally {
+    [Threading.Thread]::CurrentThread.CurrentCulture   = $originalCulture
+    [Threading.Thread]::CurrentThread.CurrentUICulture = $originalUICulture
 }

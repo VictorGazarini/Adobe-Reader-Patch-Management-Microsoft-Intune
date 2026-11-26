@@ -72,16 +72,22 @@ Ela não altera a política `bUpdater`, que é responsabilidade do perfil ADMX.
 ### Pré-requisitos
 
 - `Install-Module IntuneWin32App` na estação de administração
-- App registration no Entra ID com permissão delegada `DeviceManagementApps.ReadWrite.All`
+- Conta com papel no Intune que permita criar apps (ex.: Intune Administrator)
+- Consentimento da permissão delegada `DeviceManagementApps.ReadWrite.All` para o app **Microsoft Graph Command Line Tools** (o mesmo do `Connect-MgGraph`). Se ainda não houver, rode uma vez:
+  ```powershell
+  Connect-MgGraph -Scopes "DeviceManagementApps.ReadWrite.All"
+  ```
+
+Por padrão o script autentica com o seu usuário usando o client ID público do Microsoft Graph Command Line Tools (`14d82eec-204b-4c2f-b7e8-296a70dab67e`). Não é preciso criar app registration. Para usar um app registration próprio, passe `-ClientId`.
 
 ### Uso
 
 ```powershell
 # Cria o pacote + supersedence
-.\packaging\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -ClientId "<app-id>"
+.\packaging\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com"
 
 # Cria e atribui ao grupo das máquinas atrasadas
-.\packaging\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -ClientId "<app-id>" -GroupId "<group-id>"
+.\packaging\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -GroupId "<group-id>"
 ```
 
 ## Observações

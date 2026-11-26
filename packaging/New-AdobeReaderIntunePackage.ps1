@@ -10,17 +10,18 @@
     - Supersedence (Update) sobre o pacote anterior, mantendo a cadeia curta
     - Atribuicao e limpeza de pacotes antigos sao opcionais
 .EXAMPLE
-    .\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -ClientId "<app-id>"
+    .\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com"
 .EXAMPLE
-    .\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -ClientId "<app-id>" -GroupId "<group-id>"
+    .\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -GroupId "<group-id>"
 #>
 param(
     [ValidateSet('x64','x86')]
     [string]$Arch       = 'x64',
     [Parameter(Mandatory)]
     [string]$TenantId,
-    [Parameter(Mandatory)]
-    [string]$ClientId,
+    # Padrao: app "Microsoft Graph Command Line Tools", o mesmo usado pelo Connect-MgGraph.
+    # Autentica com o seu usuario, sem precisar criar app registration.
+    [string]$ClientId   = "14d82eec-204b-4c2f-b7e8-296a70dab67e",
     [string]$WorkDir    = "C:\Temp\AdobeReaderPkg",
     [string]$GroupId    = "",        # opcional: ID do grupo para atribuir (required)
     [switch]$CleanupOld              # opcional: apaga pacotes antigos, mantem os 2 ultimos

@@ -75,7 +75,14 @@ Write-Host "Baixando $mspUrl"
 Invoke-WebRequest -Uri $mspUrl -OutFile (Join-Path $srcDir $mspName) -UseBasicParsing
 
 # --- 4) Empacota ---
-$pkg = New-IntuneWin32AppPackage -SourceFolder $srcDir -SetupFile $mspName -OutputFolder $outDir
+# Usa o IntuneWinAppUtil.exe da pasta do script, se existir; senao o modulo baixa sozinho.
+$pkgParams = @{ SourceFolder = $srcDir; SetupFile = $mspName; OutputFolder = $outDir }
+$localUtil = Join-Path $PSScriptRoot "IntuneWinAppUtil.exe"
+if (Test-Path $localUtil) {
+    $pkgParams.IntuneWinAppUtilPath = $localUtil
+    Write-Host "Usando $localUtil"
+}
+$pkg = New-IntuneWin32AppPackage @pkgParams
 
 # --- 5) Regras ---
 # Deteccao: versao do executavel >= ultima versao

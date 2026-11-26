@@ -72,6 +72,7 @@ Ela não altera a política `bUpdater`, que é responsabilidade do perfil ADMX.
 ### Pré-requisitos
 
 - `Install-Module IntuneWin32App` na estação de administração
+- `IntuneWinAppUtil.exe` ([Microsoft-Win32-Content-Prep-Tool](https://github.com/microsoft/Microsoft-Win32-Content-Prep-Tool)) na mesma pasta do script. Se não estiver lá, o módulo tenta baixar sozinho.
 - Conta com papel no Intune que permita criar apps (ex.: Intune Administrator)
 - Consentimento da permissão delegada `DeviceManagementApps.ReadWrite.All` para o app **Microsoft Graph Command Line Tools** (o mesmo do `Connect-MgGraph`). Se ainda não houver, rode uma vez:
   ```powershell

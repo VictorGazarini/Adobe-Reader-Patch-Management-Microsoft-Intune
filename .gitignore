@@ -1,0 +1,5 @@
+# Artefatos de empacotamento
+*.msp
+*.intunewin
+Source/
+Output/

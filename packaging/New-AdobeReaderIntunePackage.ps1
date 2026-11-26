@@ -1,0 +1,143 @@
+#Requires -Modules IntuneWin32App
+<#
+.SYNOPSIS
+    Baixa o MSP mais recente do Adobe Acrobat Reader DC, cria o Win32 app no Intune
+    e configura supersedence sobre a versao anterior.
+.DESCRIPTION
+    - Consulta a ultima versao na API do Reader Download Center (rdc.adobe.io)
+    - Idempotente: se a versao ja existir no Intune, nao faz nada
+    - Cria o app com comando de instalacao, regra de deteccao e requisitos
+    - Supersedence (Update) sobre o pacote anterior, mantendo a cadeia curta
+    - Atribuicao e limpeza de pacotes antigos sao opcionais
+.EXAMPLE
+    .\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -ClientId "<app-id>"
+.EXAMPLE
+    .\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -ClientId "<app-id>" -GroupId "<group-id>"
+#>
+param(
+    [ValidateSet('x64','x86')]
+    [string]$Arch       = 'x64',
+    [Parameter(Mandatory)]
+    [string]$TenantId,
+    [Parameter(Mandatory)]
+    [string]$ClientId,
+    [string]$WorkDir    = "C:\Temp\AdobeReaderPkg",
+    [string]$GroupId    = "",        # opcional: ID do grupo para atribuir (required)
+    [switch]$CleanupOld              # opcional: apaga pacotes antigos, mantem os 2 ultimos
+)
+
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$namePrefix = "Adobe Acrobat Reader Update"
+$nameSuffix = "($Arch)"
+
+# --- 1) Ultima versao na Adobe ---
+$api    = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
+$latest = (Invoke-RestMethod -Uri $api -UseBasicParsing).products.reader[0].version   # ex: 25.001.20756
+$verNum = $latest -replace '\.', ''                                                    # ex: 2500120756
+$detVer = ([version]$latest).ToString()                                                # ex: 25.1.20756
+Write-Host "Ultima versao Adobe: $latest"
+
+# --- 2) Conecta no Intune e checa se ja existe ---
+Connect-MSIntuneGraph -TenantID $TenantId -ClientID $ClientId -Interactive
+$displayName = "$namePrefix $latest $nameSuffix"
+
+if (Get-IntuneWin32App -DisplayName $displayName -WarningAction SilentlyContinue) {
+    Write-Host "Ja existe no Intune: $displayName - nada a fazer."
+    return
+}
+
+# Pacotes anteriores (mesmo padrao de nome e arquitetura), do mais novo para o mais antigo
+$previousApps = @(Get-IntuneWin32App -DisplayName $namePrefix -WarningAction SilentlyContinue |
+    Where-Object { $_.displayName -like "$namePrefix * $nameSuffix" -and $_.displayVersion } |
+    Sort-Object { [version]$_.displayVersion } -Descending)
+
+# --- 3) Baixa o MSP ---
+if ($Arch -eq 'x64') {
+    $mspName = "AcroRdrDCx64Upd$verNum`_MUI.msp"
+    $mspUrl  = "https://ardownload2.adobe.com/pub/adobe/acrobat/win/AcrobatDC/$verNum/$mspName"
+    $exeDir  = "C:\Program Files\Adobe\Acrobat DC\Acrobat"
+    $exeName = "Acrobat.exe"
+} else {
+    $mspName = "AcroRdrDCUpd$verNum`_MUI.msp"
+    $mspUrl  = "https://ardownload2.adobe.com/pub/adobe/reader/win/AcrobatDC/$verNum/$mspName"
+    $exeDir  = "C:\Program Files (x86)\Adobe\Acrobat Reader DC\Reader"
+    $exeName = "AcroRd32.exe"
+}
+
+$srcDir = Join-Path $WorkDir "Source\$verNum"
+$outDir = Join-Path $WorkDir "Output\$verNum"
+New-Item -ItemType Directory -Path $srcDir, $outDir -Force | Out-Null
+
+Write-Host "Baixando $mspUrl"
+Invoke-WebRequest -Uri $mspUrl -OutFile (Join-Path $srcDir $mspName) -UseBasicParsing
+
+# --- 4) Empacota ---
+$pkg = New-IntuneWin32AppPackage -SourceFolder $srcDir -SetupFile $mspName -OutputFolder $outDir
+
+# --- 5) Regras ---
+# Deteccao: versao do executavel >= ultima versao
+$detection = New-IntuneWin32AppDetectionRuleFile -Version `
+    -Path $exeDir -FileOrFolder $exeName `
+    -Operator greaterThanOrEqual -VersionValue $detVer `
+    -Check32BitOn64System $false
+
+# Requisito base
+$requirement = New-IntuneWin32AppRequirementRule -Architecture $Arch `
+    -MinimumSupportedWindowsRelease "W10_21H2"
+
+# Requisito extra: so aplica onde o Reader ja existe (nunca instala do zero)
+$reqReader = New-IntuneWin32AppRequirementRuleFile -Existence `
+    -Path $exeDir -FileOrFolder $exeName `
+    -DetectionType exists -Check32BitOn64System $false
+
+# --- 6) Cria o app no Intune ---
+$app = Add-IntuneWin32App -FilePath $pkg.Path `
+    -DisplayName $displayName `
+    -Description "Patch cumulativo do Adobe Acrobat Reader DC $latest (Continuous). Gerado automaticamente." `
+    -Publisher "Adobe" `
+    -AppVersion $latest `
+    -InstallExperience system `
+    -RestartBehavior suppress `
+    -DetectionRule $detection `
+    -RequirementRule $requirement `
+    -AdditionalRequirementRule $reqReader `
+    -InstallCommandLine "msiexec.exe /p `"$mspName`" /qn /norestart REBOOT=ReallySuppress" `
+    -UninstallCommandLine "cmd.exe /c exit 0"
+
+Write-Host "App criado: $($app.id)"
+
+# --- 7) Supersedence sobre a versao anterior ---
+if ($previousApps.Count -gt 0) {
+    $prev = $previousApps[0]
+    Write-Host "Configurando supersedence: $displayName substitui $($prev.displayName)"
+
+    $sup = New-IntuneWin32AppSupersedence -ID $prev.id -SupersedenceType "Update"
+    Add-IntuneWin32AppSupersedence -ID $app.id -Supersedence $sup
+
+    # Mantem a cadeia curta: o anterior deixa de substituir o mais antigo
+    try {
+        Remove-IntuneWin32AppSupersedence -ID $prev.id -ErrorAction Stop
+        Write-Host "Supersedence antiga removida de $($prev.displayName)"
+    } catch {
+        Write-Host "Sem supersedence antiga em $($prev.displayName) (ok)"
+    }
+} else {
+    Write-Host "Nenhuma versao anterior encontrada - sem supersedence."
+}
+
+# --- 8) Atribuicao opcional ---
+if ($GroupId) {
+    Add-IntuneWin32AppAssignmentGroup -Include -ID $app.id -GroupID $GroupId `
+        -Intent required -Notification showReboot
+    Write-Host "Atribuido ao grupo $GroupId"
+}
+
+# --- 9) Limpeza opcional: mantem so o novo + o anterior ---
+if ($CleanupOld -and $previousApps.Count -gt 1) {
+    foreach ($old in $previousApps[1..($previousApps.Count - 1)]) {
+        Write-Host "Removendo pacote antigo: $($old.displayName)"
+        Remove-IntuneWin32App -ID $old.id
+    }
+}

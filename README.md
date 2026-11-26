@@ -1,0 +1,91 @@
+# Intune – Gestão de atualização do Adobe Acrobat Reader DC
+
+Estratégia em **três camadas** para manter o Adobe Acrobat Reader DC atualizado em um parque Windows gerenciado pelo Microsoft Intune, sem versões hardcoded e com visibilidade de conformidade.
+
+| Camada | Responsável | Papel |
+|---|---|---|
+| 1. Instalação | Imagem customizada (Adobe Customization Wizard) | Instala o Reader sem bloatware, com o ARM em modo de atualização automática (`Mode = 3`) |
+| 2. Configuração | Perfil ADMX no Intune | Trava `bUpdater = 1` em `HKLM\SOFTWARE\Policies\Adobe\Acrobat Reader\DC\FeatureLockDown` |
+| 3. Auditoria e correção | Intune Remediation (este repositório) | Verifica diariamente versão e saúde do ARM, corrige o mecanismo e reporta |
+
+Para as máquinas que não se atualizam sozinhas, um script de empacotamento gera o patch (MSP) mais recente como app Win32 no Intune.
+
+## Estrutura
+
+```
+remediation/
+  Detect-AdobeReaderUpdate.ps1     # script de detecção
+  Remediate-AdobeReaderUpdate.ps1  # script de remediação
+packaging/
+  New-AdobeReaderIntunePackage.ps1 # baixa o MSP e cria o Win32 app no Intune
+```
+
+## Remediation
+
+### Detecção
+
+1. **Versão:** compara a versão instalada com a última publicada pela Adobe, consultando a API do Reader Download Center (`rdc.adobe.io`). Nenhuma versão fica fixa no código.
+2. **Período de carência:** quando sai uma versão nova, a máquina tem `$GraceDays` (padrão: 5) para o ARM atualizar sozinho antes de ser considerada não conforme. O estado fica em `HKLM\SOFTWARE\IntuneRemediations\AdobeReaderUpdate`. Isso evita o falso **Recurred**: a remediação dispara o ARM, mas a instalação leva minutos, e a detecção pós-remediação roda logo em seguida.
+3. **Fallback offline:** se a API não responder (proxy, bloqueio, mudança no endpoint), a detecção usa a idade do executável (`$MaxAgeDays`, padrão: 45).
+4. **Saúde do mecanismo:** tarefa agendada `Adobe Acrobat Update Task`, serviço `AdobeARMservice` e política `bUpdater`.
+
+Saídas possíveis (coluna *Pre-remediation detection output*):
+
+| Saída | Significado |
+|---|---|
+| `OK \| Instalado: X \| Ultima: Y` | Em dia |
+| `OK \| ... \| Aguardando ARM (n/5 dias)` | Versão nova disponível; ARM ainda dentro do prazo |
+| `OK \| ... \| API off, binario com n dias` | API indisponível; binário recente |
+| `NAO CONFORME \| ... \| Desatualizado ha n dias` | ARM não atualizou dentro do prazo |
+| `NAO CONFORME \| ... \| Task desativada / Servico ARM parado` | Mecanismo de update quebrado |
+| `... \| Politica bUpdater ausente` | Perfil ADMX não chegou na máquina (informativo) |
+
+### Remediação
+
+- Reativa a tarefa agendada do ARM
+- Coloca o serviço `AdobeARMservice` em Automático e inicia
+- Executa o `AdobeARM.exe` para forçar a checagem imediata
+
+Ela não altera a política `bUpdater`, que é responsabilidade do perfil ADMX.
+
+### Configuração no Intune
+
+- Run this script using the logged-on credentials: **No** (SYSTEM)
+- Run script in 64-bit PowerShell: **Yes**
+- Enforce script signature check: **No** (ou **Yes**, se os scripts forem assinados)
+- Schedule: **Daily**
+
+## Empacotamento do patch
+
+`New-AdobeReaderIntunePackage.ps1` usa o módulo [IntuneWin32App](https://github.com/MSEndpointMgr/IntuneWin32App) para:
+
+1. Consultar a última versão na API da Adobe
+2. Parar sem fazer nada se essa versão já existir no Intune (seguro para agendar)
+3. Baixar o MSP cumulativo (track Continuous)
+4. Empacotar em `.intunewin` e criar o app Win32 com:
+   - **Instalação:** `msiexec /p <msp> /qn /norestart`
+   - **Detecção:** versão do executável maior ou igual à última
+   - **Requisito:** Reader já instalado (apenas aplica patch, nunca instala do zero)
+5. Configurar **supersedence** (Update) sobre o pacote anterior, mantendo a cadeia com 2 apps
+6. Opcional: atribuir a um grupo (`-GroupId`) e remover pacotes antigos (`-CleanupOld`)
+
+### Pré-requisitos
+
+- `Install-Module IntuneWin32App` na estação de administração
+- App registration no Entra ID com permissão delegada `DeviceManagementApps.ReadWrite.All`
+
+### Uso
+
+```powershell
+# Cria o pacote + supersedence
+.\packaging\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -ClientId "<app-id>"
+
+# Cria e atribui ao grupo das máquinas atrasadas
+.\packaging\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -ClientId "<app-id>" -GroupId "<group-id>"
+```
+
+## Observações
+
+- A API `rdc.adobe.io` é da Adobe, mas **não é documentada oficialmente**. Ela pode mudar sem aviso. Se o relatório começar a mostrar o fallback em massa, verifique o endpoint atual no código do módulo [Evergreen](https://github.com/aaronparker/evergreen).
+- Valide o padrão de URL do MSP e o formato da versão na regra de detecção antes do primeiro uso.
+- Teste sempre em um grupo piloto antes de expandir para todo o parque.

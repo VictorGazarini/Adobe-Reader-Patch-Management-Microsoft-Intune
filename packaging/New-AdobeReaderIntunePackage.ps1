@@ -13,10 +13,16 @@
     .\New-AdobeReaderIntunePackage.ps1
 .EXAMPLE
     .\New-AdobeReaderIntunePackage.ps1 -GroupId "<group-id>"
+.EXAMPLE
+    # Reader 32 bits instalado a partir de um pacote de idioma unico (ex.: pt-BR)
+    .\New-AdobeReaderIntunePackage.ps1 -Arch x86 -Language Single
 #>
 param(
     [ValidateSet('x64','x86')]
     [string]$Arch       = 'x64',
+    # MUI = instalacao multilingue | Single = idioma unico (ex.: pt-BR). Single so existe para x86.
+    [ValidateSet('MUI','Single')]
+    [string]$Language   = 'MUI',
     # Padrao: "organizations" = o tenant vem da conta usada no login.
     [string]$TenantId   = "organizations",
     # Padrao: app "Microsoft Graph Command Line Tools", o mesmo usado pelo Connect-MgGraph.
@@ -31,7 +37,12 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $namePrefix = "Adobe Acrobat Reader Update"
-$nameSuffix = "($Arch)"
+$nameSuffix = "($Arch $Language)"
+
+if ($Arch -eq 'x64' -and $Language -eq 'Single') {
+    throw "O Reader 64 bits so e distribuido como MUI. Use -Language MUI ou -Arch x86."
+}
+$mspSuffix = if ($Language -eq 'MUI') { "_MUI" } else { "" }
 
 # O modulo IntuneWin32App faz parse de datas no formato en-US (Test-AccessToken).
 # Em Windows pt-BR isso falha com "Parse com 3 argumentos". Forca en-US durante a execucao.
@@ -71,7 +82,7 @@ if ($Arch -eq 'x64') {
     $exeDir  = "C:\Program Files\Adobe\Acrobat DC\Acrobat"
     $exeName = "Acrobat.exe"
 } else {
-    $mspName = "AcroRdrDCUpd$verNum`_MUI.msp"
+    $mspName = "AcroRdrDCUpd$verNum$mspSuffix.msp"
     $mspUrl  = "https://ardownload2.adobe.com/pub/adobe/reader/win/AcrobatDC/$verNum/$mspName"
     $exeDir  = "C:\Program Files (x86)\Adobe\Acrobat Reader DC\Reader"
     $exeName = "AcroRd32.exe"

@@ -89,10 +89,14 @@ Por padrão o script autentica com o seu usuário (o tenant vem da própria cont
 
 # Cria e atribui ao grupo das máquinas atrasadas
 .\packaging\New-AdobeReaderIntunePackage.ps1 -GroupId "<group-id>"
+
+# Reader 32 bits instalado a partir de um pacote de idioma unico (ex.: pt-BR)
+.\packaging\New-AdobeReaderIntunePackage.ps1 -Arch x86 -Language Single
 ```
 
 ## Observações
 
 - A API `rdc.adobe.io` é da Adobe, mas **não é documentada oficialmente**. Ela pode mudar sem aviso. Se o relatório começar a mostrar o fallback em massa, verifique o endpoint atual no código do módulo [Evergreen](https://github.com/aaronparker/evergreen).
 - Valide o padrão de URL do MSP e o formato da versão na regra de detecção antes do primeiro uso.
+- O patch precisa bater com a instalação: arquitetura (`-Arch`) e idioma (`-Language`). Patch MUI sobre uma instalação de idioma único falha com `0x8007066A` (erro 1642, patch target not found). Confira o código de produto em `Uninstall`: `...-FFFF-...` é MUI; `...-1046-...` é pt-BR (idioma único).
 - Teste sempre em um grupo piloto antes de expandir para todo o parque.

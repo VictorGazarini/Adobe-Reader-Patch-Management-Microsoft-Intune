@@ -78,16 +78,16 @@ Ela não altera a política `bUpdater`, que é responsabilidade do perfil ADMX.
   Connect-MgGraph -Scopes "DeviceManagementApps.ReadWrite.All"
   ```
 
-Por padrão o script autentica com o seu usuário usando o client ID público do Microsoft Graph Command Line Tools (`14d82eec-204b-4c2f-b7e8-296a70dab67e`). Não é preciso criar app registration. Para usar um app registration próprio, passe `-ClientId`.
+Por padrão o script autentica com o seu usuário (o tenant vem da própria conta do login) usando o client ID público do Microsoft Graph Command Line Tools (`14d82eec-204b-4c2f-b7e8-296a70dab67e`). Não é preciso criar app registration. Para usar um app registration próprio, passe `-ClientId`.
 
 ### Uso
 
 ```powershell
 # Cria o pacote + supersedence
-.\packaging\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com"
+.\packaging\New-AdobeReaderIntunePackage.ps1
 
 # Cria e atribui ao grupo das máquinas atrasadas
-.\packaging\New-AdobeReaderIntunePackage.ps1 -TenantId "contoso.onmicrosoft.com" -GroupId "<group-id>"
+.\packaging\New-AdobeReaderIntunePackage.ps1 -GroupId "<group-id>"
 ```
 
 ## Observações

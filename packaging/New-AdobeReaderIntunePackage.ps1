@@ -102,7 +102,9 @@ $detection = New-IntuneWin32AppDetectionRuleFile -Version `
     -Check32BitOn64System $false
 
 # Requisito base
-$requirement = New-IntuneWin32AppRequirementRule -Architecture $Arch `
+# Requisito base: arquitetura do WINDOWS (nao do Reader). O Reader 32 bits roda em
+# Windows 64 bits, entao usar $Arch aqui bloquearia o pacote x86 em todo o parque.
+$requirement = New-IntuneWin32AppRequirementRule -Architecture "x64" `
     -MinimumSupportedWindowsRelease "W10_21H2"
 
 # Requisito extra: so aplica onde o Reader ja existe (nunca instala do zero)

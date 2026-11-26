@@ -34,6 +34,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# A barra de progresso deixa o Invoke-WebRequest/RestMethod MUITO mais lento no PowerShell 5.1
+# (inclusive no upload em blocos feito pelo modulo).
+$ProgressPreference = 'SilentlyContinue'
+$timer = [Diagnostics.Stopwatch]::StartNew()
+function Write-Step($msg) { Write-Host ("[{0:mm\:ss}] {1}" -f $timer.Elapsed, $msg) }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $namePrefix = "Adobe Acrobat Reader Update"
@@ -59,20 +64,25 @@ $api    = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Wind
 $latest = (Invoke-RestMethod -Uri $api -UseBasicParsing).products.reader[0].version   # ex: 25.001.20756
 $verNum = $latest -replace '\.', ''                                                    # ex: 2500120756
 $detVer = ([version]$latest).ToString()                                                # ex: 25.1.20756
-Write-Host "Ultima versao Adobe: $latest"
+Write-Step "Ultima versao Adobe: $latest"
 
 # --- 2) Conecta no Intune e checa se ja existe ---
 Connect-MSIntuneGraph -TenantID $TenantId -ClientID $ClientId -Interactive
 $displayName = "$namePrefix $latest $nameSuffix"
 
-if (Get-IntuneWin32App -DisplayName $displayName -WarningAction SilentlyContinue) {
-    Write-Host "Ja existe no Intune: $displayName - nada a fazer."
+Write-Step "Conectado ao Intune"
+
+# Uma unica consulta: serve para checar duplicidade e achar as versoes anteriores
+$existingApps = @(Get-IntuneWin32App -DisplayName $namePrefix -WarningAction SilentlyContinue |
+    Where-Object { $_.displayName -like "$namePrefix * $nameSuffix" })
+
+if ($existingApps | Where-Object { $_.displayName -eq $displayName }) {
+    Write-Step "Ja existe no Intune: $displayName - nada a fazer."
     return
 }
 
-# Pacotes anteriores (mesmo padrao de nome e arquitetura), do mais novo para o mais antigo
-$previousApps = @(Get-IntuneWin32App -DisplayName $namePrefix -WarningAction SilentlyContinue |
-    Where-Object { $_.displayName -like "$namePrefix * $nameSuffix" -and $_.displayVersion } |
+# Pacotes anteriores (mesmo padrao de nome, arquitetura e idioma), do mais novo para o mais antigo
+$previousApps = @($existingApps | Where-Object { $_.displayVersion } |
     Sort-Object { [version]$_.displayVersion } -Descending)
 
 # --- 3) Baixa o MSP ---
@@ -88,12 +98,30 @@ if ($Arch -eq 'x64') {
     $exeName = "AcroRd32.exe"
 }
 
-$srcDir = Join-Path $WorkDir "Source\$verNum"
-$outDir = Join-Path $WorkDir "Output\$verNum"
+# Pastas separadas por versao + arquitetura + idioma (evita misturar MSPs no mesmo pacote)
+$pkgKey  = "$verNum-$Arch-$Language"
+$srcDir  = Join-Path $WorkDir "Source\$pkgKey"
+$outDir  = Join-Path $WorkDir "Output\$pkgKey"
+$mspPath = Join-Path $srcDir $mspName
 New-Item -ItemType Directory -Path $srcDir, $outDir -Force | Out-Null
 
-Write-Host "Baixando $mspUrl"
-Invoke-WebRequest -Uri $mspUrl -OutFile (Join-Path $srcDir $mspName) -UseBasicParsing
+# Reaproveita o MSP se ja foi baixado numa execucao anterior
+if ((Test-Path $mspPath) -and (Get-Item $mspPath).Length -gt 0) {
+    Write-Step "MSP ja baixado, reaproveitando: $mspPath"
+} else {
+    Write-Step "Baixando $mspUrl"
+    Remove-Item "$mspPath.part" -Force -ErrorAction SilentlyContinue
+    try {
+        # BITS e bem mais rapido que Invoke-WebRequest para arquivos grandes
+        Start-BitsTransfer -Source $mspUrl -Destination "$mspPath.part" -ErrorAction Stop
+    } catch {
+        Write-Step "BITS indisponivel ($($_.Exception.Message)); usando Invoke-WebRequest"
+        Invoke-WebRequest -Uri $mspUrl -OutFile "$mspPath.part" -UseBasicParsing
+    }
+    # So vira .msp depois de completo: um download interrompido nunca e reaproveitado
+    Move-Item "$mspPath.part" $mspPath -Force
+    Write-Step ("Download concluido ({0:N0} MB)" -f ((Get-Item $mspPath).Length / 1MB))
+}
 
 # --- 4) Empacota ---
 # Usa o IntuneWinAppUtil.exe da pasta do script, se existir; senao o modulo baixa sozinho.
@@ -103,7 +131,11 @@ if (Test-Path $localUtil) {
     $pkgParams.IntuneWinAppUtilPath = $localUtil
     Write-Host "Usando $localUtil"
 }
+# Remove .intunewin de execucoes anteriores que falharam no upload
+Get-ChildItem $outDir -Filter *.intunewin -ErrorAction SilentlyContinue | Remove-Item -Force
+Write-Step "Empacotando"
 $pkg = New-IntuneWin32AppPackage @pkgParams
+Write-Step ("Pacote gerado: " + $pkg.Path)
 
 # --- 5) Regras ---
 # Deteccao: versao do executavel >= ultima versao
@@ -123,6 +155,8 @@ $reqReader = New-IntuneWin32AppRequirementRuleFile -Existence `
     -DetectionType exists -Check32BitOn64System $false
 
 # --- 6) Cria o app no Intune ---
+Write-Step "Enviando para o Intune (upload + commit)"
+
 $app = Add-IntuneWin32App -FilePath $pkg.Path `
     -DisplayName $displayName `
     -Description "Patch cumulativo do Adobe Acrobat Reader DC $latest (Continuous). Gerado automaticamente." `
@@ -136,7 +170,7 @@ $app = Add-IntuneWin32App -FilePath $pkg.Path `
     -InstallCommandLine "msiexec.exe /p `"$mspName`" /qn /norestart REBOOT=ReallySuppress" `
     -UninstallCommandLine "cmd.exe /c exit 0"
 
-Write-Host "App criado: $($app.id)"
+Write-Step "App criado: $($app.id)"
 
 # --- 7) Supersedence sobre a versao anterior ---
 if ($previousApps.Count -gt 0) {

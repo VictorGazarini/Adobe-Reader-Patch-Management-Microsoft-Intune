@@ -18,6 +18,8 @@ remediation/
   Remediate-AdobeReaderUpdate.ps1  # script de remediação
 packaging/
   New-AdobeReaderIntunePackage.ps1 # baixa o MSP e cria o Win32 app no Intune
+reporting/
+  Get-AdobeReaderGroupReport.ps1   # relatório de versão do Reader por grupo do Entra
 ```
 
 ## Remediation
@@ -93,6 +95,35 @@ Por padrão o script autentica com o seu usuário (o tenant vem da própria cont
 # Reader 32 bits instalado a partir de um pacote de idioma unico (ex.: pt-BR)
 .\packaging\New-AdobeReaderIntunePackage.ps1 -Arch x86 -Language Single
 ```
+
+## Relatório por grupo
+
+`Get-AdobeReaderGroupReport.ps1` mostra, para os dispositivos de um grupo do Entra ID, quais têm o Reader e quais estão desatualizados.
+
+1. Valida a API da Adobe (`rdc.adobe.io`) e obtém a última versão
+2. Lê os dispositivos do grupo (inclui grupos aninhados)
+3. Cruza com os dispositivos gerenciados do Intune (`azureADDeviceId`) e consulta os **apps detectados** de cada um, em lotes de 20 via Graph `$batch` (com nova tentativa em caso de 429)
+4. Classifica cada máquina: `Atualizado`, `Desatualizado`, `Sem Reader`, `Fora do Intune` ou `Erro na consulta`
+5. Mostra o resumo por status e por versão e exporta um CSV completo na Área de Trabalho
+
+### Pré-requisitos
+
+- Módulo `Microsoft.Graph.Authentication`
+- Permissões delegadas: `DeviceManagementManagedDevices.Read.All`, `GroupMember.Read.All`, `Device.Read.All`
+
+### Uso
+
+```powershell
+# Só valida a API da Adobe
+.\reporting\Get-AdobeReaderGroupReport.ps1 -SomenteValidarApi
+
+# Relatório de um grupo (nome ou ObjectId)
+.\reporting\Get-AdobeReaderGroupReport.ps1 -Grupo "GRP-Intune-Windows-Piloto"
+```
+
+O filtro do nome do app fica em `Get-ScriptConfig` (`FiltroApp` / `ExcluirApp`). Confira a coluna `AppDetectado` do CSV no primeiro uso.
+O inventário de apps detectados do Intune não é em tempo real: uma máquina recém-atualizada pode aparecer como desatualizada até o próximo inventário.
+Grupos com usuários não são suportados; apenas membros do tipo dispositivo entram no relatório.
 
 ## Observações
 

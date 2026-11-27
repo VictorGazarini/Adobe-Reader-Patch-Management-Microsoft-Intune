@@ -102,10 +102,12 @@ Por padrão o script autentica com o seu usuário (o tenant vem da própria cont
 
 1. Valida a API da Adobe (`rdc.adobe.io`) e obtém a última versão
 2. Lê os dispositivos do grupo de consulta (inclui grupos aninhados)
-3. Cruza com os dispositivos gerenciados do Intune (`azureADDeviceId`) e consulta os **apps detectados** de cada um, em lotes de 20 via Graph `$batch`
+3. Cruza com os dispositivos gerenciados do Intune (`azureADDeviceId`) e lê o inventário de apps:
+   - `Export` (padrão): relatório `AppInvRawData` do Intune, uma única requisição para o tenant todo. Indicado para volume massivo.
+   - `PorDispositivo`: `detectedApps` de cada máquina em lotes de 20 via `$batch`. Usado automaticamente se o export falhar.
 4. Classifica cada máquina: `Atualizado`, `Desatualizado`, `Sem Reader`, `Fora do Intune` ou `Erro na consulta`
 5. Mostra o resumo por status e por versão e exporta um CSV completo na Área de Trabalho
-6. Opcional: adiciona os desatualizados no **grupo de destino** em bulk (`members@odata.bind`, 20 por requisição) e, se ativado, remove do destino quem já atualizou (`$batch`)
+6. Opcional: adiciona os desatualizados no **grupo de destino** via Graph `$batch` (20 `POST members/$ref` por chamada) e, se ativado, remove do destino quem já atualizou. Cada item tem status próprio: 429 e 5xx voltam para a fila respeitando o `Retry-After`; "já é membro" conta como sucesso. Os erros vão para um `.txt` na Área de Trabalho.
 
 ### Configuração
 
@@ -118,6 +120,7 @@ $GrupoDestino  = ""                     # recebe os desatualizados ("" = não al
 $Simular              = $true    # $true = só mostra o que faria no destino
 $RemoverQuemAtualizou = $false   # $true = tira do destino quem já atualizou
 $SomenteValidarApi    = $false   # $true = só testa a API da Adobe
+$FonteInventario      = "Export" # "Export" ou "PorDispositivo"
 ```
 
 Abra no PowerShell ISE, ajuste as variáveis e aperte **F5**.
@@ -128,7 +131,8 @@ A remoção só considera dispositivos do grupo de consulta classificados como `
 ### Pré-requisitos
 
 - Módulo `Microsoft.Graph.Authentication`
-- Permissões delegadas: `DeviceManagementManagedDevices.Read.All`, `Device.Read.All`, `GroupMember.Read.All`
+- Permissões delegadas: `DeviceManagementManagedDevices.Read.All`, `DeviceManagementApps.Read.All`, `Device.Read.All`, `GroupMember.Read.All`
+- O modo `Export` baixa o relatório de um blob do Azure (`*.blob.core.windows.net`). Se o proxy bloquear, o script cai para `PorDispositivo`.
   (`GroupMember.ReadWrite.All` quando `$Simular = $false` e há grupo de destino)
 
 ### Observações do relatório

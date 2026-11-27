@@ -10,11 +10,16 @@
   4. Classifica: Atualizado / Desatualizado / Sem Reader / Fora do Intune.
   5. Mostra o resumo e exporta CSV.
   6. (Opcional) Adiciona os DESATUALIZADOS num grupo de destino do Entra
-     em bulk (20 membros por requisição) e, se ativado, remove do destino
-     quem já atualizou.
+     via Graph $batch (20 operações por chamada, status por item, respeita
+     Retry-After) e, se ativado, remove do destino quem já atualizou.
+
+  Inventário: por padrão usa o export AppInvRawData do Intune (uma única
+  requisição para o tenant todo). Se o export falhar, cai para a consulta
+  por dispositivo automaticamente.
 
   Requer o módulo Microsoft.Graph.Authentication.
   Permissões (delegadas): DeviceManagementManagedDevices.Read.All,
+                          DeviceManagementApps.Read.All,
                           Device.Read.All, GroupMember.Read.All
                           (GroupMember.ReadWrite.All quando altera o destino)
 
@@ -31,6 +36,9 @@ $Simular                 = $true    # $true = só mostra o que faria no destino 
 $RemoverQuemAtualizou    = $false   # $true = tira do destino quem já está atualizado
 $SomenteValidarApi       = $false   # $true = só testa a API da Adobe e para
 
+$FonteInventario         = "Export" # "Export" = relatório AppInvRawData do Intune (rápido p/ volume massivo)
+                                    # "PorDispositivo" = detectedApps de cada máquina via $batch
+
 # =====================================================================
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +52,7 @@ function Get-ScriptConfig {
         # Regex do que NÃO é Reader (evita contar o Pro/Standard antigo)
         ExcluirApp = '\bPro\b|Standard|Customization|Language Pack|Update'
         PastaSaida = Join-Path $env:USERPROFILE "Desktop"
-        Scopes     = @("DeviceManagementManagedDevices.Read.All", "Device.Read.All",
+        Scopes     = @("DeviceManagementManagedDevices.Read.All", "DeviceManagementApps.Read.All", "Device.Read.All",
                        $(if ($escrita) { "GroupMember.ReadWrite.All" } else { "GroupMember.Read.All" }))
     }
 }
@@ -234,86 +242,166 @@ function Assert-GrupoEditavel {
 # =====================================================================
 #  BULK — adicionar e remover membros
 # =====================================================================
-function Add-DevicesToGroupBulk {
-    # PATCH /groups/{id} com members@odata.bind: até 20 membros por requisição
+function Invoke-GroupMembershipBatch {
+    # Adiciona ou remove dispositivos de um grupo via Graph $batch.
+    # 20 operações por chamada, status individual por item,
+    # 429 volta para a fila respeitando o Retry-After.
     param(
         [Parameter(Mandatory)] [string]$GroupId,
-        [Parameter(Mandatory)] [string[]]$ObjectIds
+        [Parameter(Mandatory)] [string[]]$ObjectIds,
+        [Parameter(Mandatory)] [ValidateSet("Adicionar", "Remover")] [string]$Operacao,
+        [int]$MaxRodadas = 6
     )
 
-    $ok = 0; $erros = [System.Collections.Generic.List[string]]::new()
+    $ok = 0
+    $erros = [System.Collections.Generic.List[string]]::new()
+    $fila = @($ObjectIds)
+    $total = $fila.Count
 
-    for ($i = 0; $i -lt $ObjectIds.Count; $i += 20) {
-        $lote = @($ObjectIds[$i..([Math]::Min($i + 19, $ObjectIds.Count - 1))])
-        Write-Progress -Activity "Adicionando ao grupo de destino" -Status "$([Math]::Min($i + 20, $ObjectIds.Count)) de $($ObjectIds.Count)" `
-            -PercentComplete ([int](([Math]::Min($i + 20, $ObjectIds.Count) / $ObjectIds.Count) * 100))
+    for ($rodada = 1; $rodada -le $MaxRodadas -and $fila.Count -gt 0; $rodada++) {
+        $reenviar = [System.Collections.Generic.List[string]]::new()
+        $espera = 0
 
-        $body = @{ 'members@odata.bind' = @($lote | ForEach-Object { "https://graph.microsoft.com/v1.0/directoryObjects/$_" }) } |
-                ConvertTo-Json -Depth 3
+        for ($i = 0; $i -lt $fila.Count; $i += 20) {
+            $lote = @($fila[$i..([Math]::Min($i + 19, $fila.Count - 1))])
+            $feitos = [Math]::Min($i + 20, $fila.Count)
+            Write-Progress -Activity "$Operacao no grupo de destino" `
+                -Status "$feitos de $($fila.Count) (rodada $rodada) | ok: $ok" `
+                -PercentComplete ([int](($feitos / $fila.Count) * 100))
 
-        $feito = $false
-        for ($t = 1; $t -le 3 -and -not $feito; $t++) {
-            try {
-                Invoke-MgGraphRequest -Method PATCH -Uri "https://graph.microsoft.com/v1.0/groups/$GroupId" `
-                    -Body $body -ContentType "application/json" | Out-Null
-                $ok += $lote.Count; $feito = $true
-            } catch {
-                if ($_.Exception.Message -match '429|TooManyRequests' -and $t -lt 3) {
-                    Start-Sleep -Seconds (10 * $t); continue
-                }
-                # lote falhou (ex.: um já era membro): tenta um a um
-                foreach ($id in $lote) {
-                    try {
-                        $b = @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$id" } | ConvertTo-Json
-                        Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/groups/$GroupId/members/`$ref" `
-                            -Body $b -ContentType "application/json" | Out-Null
-                        $ok++
-                    } catch {
-                        if ($_.Exception.Message -match 'already exist') { $ok++ }
-                        else { $erros.Add("$id : $($_.Exception.Message)") }
-                    }
-                }
-                $feito = $true
-            }
-        }
-    }
-    Write-Progress -Activity "Adicionando ao grupo de destino" -Completed
-    [pscustomobject]@{ Sucesso = $ok; Erros = $erros }
-}
-
-function Remove-DevicesFromGroupBulk {
-    # DELETE /groups/{id}/members/{id}/$ref em $batch de 20
-    param(
-        [Parameter(Mandatory)] [string]$GroupId,
-        [Parameter(Mandatory)] [string[]]$ObjectIds
-    )
-
-    $ok = 0; $erros = [System.Collections.Generic.List[string]]::new()
-    $pendentes = @($ObjectIds)
-
-    for ($t = 1; $t -le 3 -and $pendentes.Count -gt 0; $t++) {
-        $retry = [System.Collections.Generic.List[string]]::new()
-        for ($i = 0; $i -lt $pendentes.Count; $i += 20) {
-            $lote = @($pendentes[$i..([Math]::Min($i + 19, $pendentes.Count - 1))])
             $reqs = for ($k = 0; $k -lt $lote.Count; $k++) {
-                @{ id = "$k"; method = "DELETE"; url = "/groups/$GroupId/members/$($lote[$k])/`$ref" }
+                if ($Operacao -eq "Adicionar") {
+                    @{
+                        id      = "$k"
+                        method  = "POST"
+                        url     = "/groups/$GroupId/members/`$ref"
+                        headers = @{ "Content-Type" = "application/json" }
+                        body    = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$($lote[$k])" }
+                    }
+                } else {
+                    @{ id = "$k"; method = "DELETE"; url = "/groups/$GroupId/members/$($lote[$k])/`$ref" }
+                }
             }
-            $body = @{ requests = @($reqs) } | ConvertTo-Json -Depth 4
-            $r = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/`$batch" `
-                 -Body $body -ContentType "application/json" -OutputType PSObject
+            $body = @{ requests = @($reqs) } | ConvertTo-Json -Depth 6
+
+            try {
+                $r = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/`$batch" `
+                     -Body $body -ContentType "application/json" -OutputType PSObject
+            } catch {
+                # a chamada $batch inteira falhou (rede/429 no envelope): lote volta para a fila
+                $lote | ForEach-Object { $reenviar.Add($_) }
+                $espera = [Math]::Max($espera, 15)
+                continue
+            }
 
             foreach ($resp in $r.responses) {
-                $id = $lote[[int]$resp.id]
-                if ($resp.status -in 204, 404) { $ok++ }
-                elseif ($resp.status -eq 429) { $retry.Add($id) }
-                else { $erros.Add("$id : HTTP $($resp.status)") }
+                $id  = $lote[[int]$resp.id]
+                $msg = "$($resp.body.error.message)"
+                switch ($resp.status) {
+                    { $_ -in 200, 204 } { $ok++; break }
+                    429 {
+                        $reenviar.Add($id)
+                        $ra = 0; [int]::TryParse("$($resp.headers.'Retry-After')", [ref]$ra) | Out-Null
+                        $espera = [Math]::Max($espera, [Math]::Max($ra, 5))
+                        break
+                    }
+                    { $_ -ge 500 } { $reenviar.Add($id); $espera = [Math]::Max($espera, 10); break }
+                    400 {
+                        # já era membro conta como sucesso
+                        if ($Operacao -eq "Adicionar" -and $msg -match 'already exist') { $ok++ }
+                        else { $erros.Add("$id : HTTP 400 $msg") }
+                        break
+                    }
+                    404 {
+                        # ao remover, "não é membro" conta como sucesso
+                        if ($Operacao -eq "Remover") { $ok++ } else { $erros.Add("$id : HTTP 404 (objeto não existe) $msg") }
+                        break
+                    }
+                    default { $erros.Add("$id : HTTP $($resp.status) $msg") }
+                }
             }
         }
-        $pendentes = @($retry)
-        if ($pendentes.Count) { Start-Sleep -Seconds (10 * $t) }
+
+        $fila = @($reenviar)
+        if ($fila.Count -gt 0 -and $rodada -lt $MaxRodadas) {
+            Write-Host "$($fila.Count) item(ns) com throttling/erro temporário. Nova rodada em $espera s..." -ForegroundColor Yellow
+            Start-Sleep -Seconds $espera
+        }
     }
-    foreach ($id in $pendentes) { $erros.Add("$id : limite de requisições (429)") }
-    [pscustomobject]@{ Sucesso = $ok; Erros = $erros }
+    Write-Progress -Activity "$Operacao no grupo de destino" -Completed
+
+    foreach ($id in $fila) { $erros.Add("$id : não concluído após $MaxRodadas rodadas") }
+    [pscustomobject]@{ Total = $total; Sucesso = $ok; Erros = $erros }
+}
+
+function Show-ErrosBatch {
+    # mostra até 10 erros na tela e salva todos num arquivo (útil em volume massivo)
+    param($Resultado, [string]$Pasta, [string]$Prefixo)
+    if (-not $Resultado.Erros.Count) { return }
+    $Resultado.Erros | Select-Object -First 10 | ForEach-Object { Write-Host "  ERRO $_" -ForegroundColor Red }
+    $arq = Join-Path $Pasta ("AdobeReader_Erros_{0}_{1}.txt" -f $Prefixo, (Get-Date -Format "yyyyMMdd_HHmm"))
+    $Resultado.Erros | Set-Content -Path $arq -Encoding UTF8
+    Write-Host "  Lista completa de erros: $arq" -ForegroundColor Yellow
+}
+
+# =====================================================================
+#  INVENTÁRIO VIA EXPORT (AppInvRawData)
+# =====================================================================
+function Get-AppInventoryExport {
+    # Gera o relatório "Discovered apps" do tenant todo numa única requisição,
+    # baixa o CSV e devolve hashtable IntuneDeviceId -> apps que batem no filtro.
+    param(
+        [Parameter(Mandatory)] [string]$Filtro,
+        [Parameter(Mandatory)] [string]$Excluir,
+        [int]$TimeoutMin = 20
+    )
+
+    $body = @{
+        reportName = "AppInvRawData"
+        format     = "csv"
+        select     = @("DeviceId", "DeviceName", "ApplicationName", "ApplicationVersion", "Platform")
+    } | ConvertTo-Json
+
+    Write-Host "Solicitando export AppInvRawData ao Intune..."
+    $job = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs" `
+           -Body $body -ContentType "application/json" -OutputType PSObject
+
+    $limite = (Get-Date).AddMinutes($TimeoutMin)
+    do {
+        Start-Sleep -Seconds 5
+        $job = Invoke-MgGraphRequest -Method GET -OutputType PSObject `
+               -Uri "https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs('$($job.id)')"
+        Write-Progress -Activity "Export AppInvRawData" -Status "Status: $($job.status)"
+        if ($job.status -eq 'failed') { throw "Export do Intune retornou 'failed'." }
+        if ((Get-Date) -gt $limite)   { throw "Export não terminou em $TimeoutMin minutos." }
+    } while ($job.status -ne 'completed')
+    Write-Progress -Activity "Export AppInvRawData" -Completed
+
+    $tmp = Join-Path $env:TEMP ("AppInv_" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $zip = Join-Path $tmp "export.zip"
+        Write-Host "Baixando export..."
+        Invoke-WebRequest -Uri $job.url -OutFile $zip -UseBasicParsing
+        Expand-Archive -Path $zip -DestinationPath $tmp -Force
+        $csv = Get-ChildItem -Path $tmp -Filter *.csv | Select-Object -First 1
+        if (-not $csv) { throw "O export não trouxe CSV." }
+
+        Write-Host "Lendo inventário ($([Math]::Round($csv.Length / 1MB, 1)) MB)..."
+        $mapa = @{}
+        # streaming: só guarda as linhas do Reader
+        Import-Csv -Path $csv.FullName -Encoding UTF8 |
+            Where-Object { $_.ApplicationName -match $Filtro -and $_.ApplicationName -notmatch $Excluir } |
+            ForEach-Object {
+                $id = $_.DeviceId
+                if (-not $mapa.ContainsKey($id)) { $mapa[$id] = [System.Collections.Generic.List[object]]::new() }
+                $mapa[$id].Add([pscustomobject]@{ displayName = $_.ApplicationName; version = $_.ApplicationVersion })
+            }
+        Write-Host "Dispositivos com Reader no inventário do tenant: $($mapa.Count)" -ForegroundColor Green
+        $mapa
+    } finally {
+        Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # =====================================================================
@@ -375,8 +463,20 @@ try {
     }
     $noIntune = @($pares | Where-Object { $_.Intune })
 
-    $urls = @($noIntune | ForEach-Object { "/deviceManagement/managedDevices/$($_.Intune.id)?`$expand=detectedApps" })
-    $respostas = if ($urls) { Invoke-GraphBatch -Urls $urls } else { @{} }
+    # ---- Inventário de apps ----
+    $appsPorDevice = $null
+    if ($FonteInventario -eq "Export") {
+        try {
+            $appsPorDevice = Get-AppInventoryExport -Filtro $cfg.FiltroApp -Excluir $cfg.ExcluirApp
+        } catch {
+            Write-Host "Export falhou ($($_.Exception.Message)). Usando consulta por dispositivo." -ForegroundColor Yellow
+        }
+    }
+    $respostas = @{}
+    if (-not $appsPorDevice) {
+        $urls = @($noIntune | ForEach-Object { "/deviceManagement/managedDevices/$($_.Intune.id)?`$expand=detectedApps" })
+        if ($urls) { $respostas = Invoke-GraphBatch -Urls $urls }
+    }
 
     $relatorio = foreach ($p in $pares) {
         $linha = [ordered]@{
@@ -395,12 +495,19 @@ try {
         } else {
             $linha.Usuario    = $p.Intune.userPrincipalName
             $linha.UltimoSync = ([datetime]$p.Intune.lastSyncDateTime).ToString("dd/MM/yyyy HH:mm")
-            $body = $respostas["/deviceManagement/managedDevices/$($p.Intune.id)?`$expand=detectedApps"]
+            if ($appsPorDevice) {
+                $apps = $appsPorDevice[$p.Intune.id]      # sem entrada = sem Reader no inventário
+                $consultou = $true
+            } else {
+                $body = $respostas["/deviceManagement/managedDevices/$($p.Intune.id)?`$expand=detectedApps"]
+                $apps = $body.detectedApps
+                $consultou = [bool]$body
+            }
 
-            if (-not $body) {
+            if (-not $consultou) {
                 $linha.Status = "Erro na consulta"
             } else {
-                $r = Get-ReaderFromDetectedApps -Apps $body.detectedApps -Filtro $cfg.FiltroApp -Excluir $cfg.ExcluirApp
+                $r = Get-ReaderFromDetectedApps -Apps $apps -Filtro $cfg.FiltroApp -Excluir $cfg.ExcluirApp
                 if (-not $r) {
                     $linha.Status = "Sem Reader"
                 } else {
@@ -461,14 +568,14 @@ try {
             Write-Host "SIMULAÇÃO: nada foi alterado. Troque `$Simular para `$false para aplicar." -ForegroundColor Yellow
         } else {
             if ($adicionar) {
-                $r = Add-DevicesToGroupBulk -GroupId $dest.id -ObjectIds @($adicionar.EntraObjectId)
-                Write-Host "Adicionados: $($r.Sucesso)" -ForegroundColor Green
-                $r.Erros | ForEach-Object { Write-Host "  ERRO $_" -ForegroundColor Red }
+                $r = Invoke-GroupMembershipBatch -GroupId $dest.id -ObjectIds @($adicionar.EntraObjectId) -Operacao Adicionar
+                Write-Host "Adicionados: $($r.Sucesso) de $($r.Total) | Erros: $($r.Erros.Count)" -ForegroundColor Green
+                Show-ErrosBatch -Resultado $r -Pasta $cfg.PastaSaida -Prefixo "Adicionar"
             }
             if ($remover) {
-                $r = Remove-DevicesFromGroupBulk -GroupId $dest.id -ObjectIds @($remover.EntraObjectId)
-                Write-Host "Removidos: $($r.Sucesso)" -ForegroundColor Green
-                $r.Erros | ForEach-Object { Write-Host "  ERRO $_" -ForegroundColor Red }
+                $r = Invoke-GroupMembershipBatch -GroupId $dest.id -ObjectIds @($remover.EntraObjectId) -Operacao Remover
+                Write-Host "Removidos: $($r.Sucesso) de $($r.Total) | Erros: $($r.Erros.Count)" -ForegroundColor Green
+                Show-ErrosBatch -Resultado $r -Pasta $cfg.PastaSaida -Prefixo "Remover"
             }
             if (-not $adicionar -and -not $remover) { Write-Host "Nada a alterar no destino." -ForegroundColor Green }
         }

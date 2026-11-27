@@ -29,7 +29,7 @@
 # =====================================================================
 #  VARIÁVEIS — edite só aqui
 # =====================================================================
-$GrupoConsulta = "9c4eb577-f2d9-4a18-99f5-20c1352abcfb"   # nome ou ObjectId do grupo que será analisado
+$GrupoConsulta = ""                                       # nome ou ObjectId do grupo que será analisado
 $GrupoDestino  = ""                                       # nome ou ObjectId do grupo que recebe os desatualizados ("" = não alimenta)
 
 $Simular                 = $true    # $true = só mostra o que faria no destino | $false = aplica
@@ -97,7 +97,8 @@ function Connect-GraphSeNecessario {
         throw "Módulo Microsoft.Graph.Authentication não encontrado."
     }
     $ctx = Get-MgContext
-    $faltando = if ($ctx) { $Scopes | Where-Object { $ctx.Scopes -notcontains $_ } } else { $Scopes }
+    $faltando = $Scopes
+    if ($ctx) { $faltando = @($Scopes | Where-Object { $ctx.Scopes -notcontains $_ }) }
     if ($faltando) {
         Connect-MgGraph -Scopes $Scopes -NoWelcome
     }
@@ -513,9 +514,9 @@ try {
                 } else {
                     $linha.VersaoInstalada = $r.Texto
                     $linha.AppDetectado    = $r.Nome
-                    $linha.Status = if (-not $r.Versao) { "Versão ilegível" }
-                                    elseif ($r.Versao -lt $latest.Versao) { "Desatualizado" }
-                                    else { "Atualizado" }
+                    if (-not $r.Versao)                   { $linha.Status = "Versão ilegível" }
+                    elseif ($r.Versao -lt $latest.Versao) { $linha.Status = "Desatualizado" }
+                    else                                  { $linha.Status = "Atualizado" }
                 }
             }
         }
@@ -553,9 +554,10 @@ try {
         $atuais = Get-GroupDirectDeviceIds -GroupId $dest.id
 
         $adicionar = @($desat | Where-Object { -not $atuais.Contains($_.EntraObjectId) })
-        $remover   = if ($RemoverQuemAtualizou) {
-            @($relatorio | Where-Object { $_.Status -eq 'Atualizado' -and $atuais.Contains($_.EntraObjectId) })
-        } else { @() }
+        $remover = @()
+        if ($RemoverQuemAtualizou) {
+            $remover = @($relatorio | Where-Object { $_.Status -eq 'Atualizado' -and $atuais.Contains($_.EntraObjectId) })
+        }
 
         Write-Host "Membros atuais (dispositivos): $($atuais.Count)"
         Write-Host "Desatualizados já no destino:  $($desat.Count - $adicionar.Count)"

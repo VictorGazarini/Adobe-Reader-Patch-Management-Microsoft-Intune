@@ -9,29 +9,34 @@
      detectados de cada um (Graph $batch, 20 por requisição).
   4. Classifica: Atualizado / Desatualizado / Sem Reader / Fora do Intune.
   5. Mostra o resumo e exporta CSV.
+  6. (Opcional) Adiciona os DESATUALIZADOS num grupo de destino do Entra
+     em bulk (20 membros por requisição) e, se ativado, remove do destino
+     quem já atualizou.
 
   Requer o módulo Microsoft.Graph.Authentication.
   Permissões (delegadas): DeviceManagementManagedDevices.Read.All,
-                          GroupMember.Read.All, Device.Read.All
+                          Device.Read.All, GroupMember.Read.All
+                          (GroupMember.ReadWrite.All quando altera o destino)
 
-.EXAMPLE
-  .\Get-AdobeReaderGroupReport.ps1 -Grupo "GRP-Intune-Windows-Piloto"
-
-.EXAMPLE
-  .\Get-AdobeReaderGroupReport.ps1 -SomenteValidarApi
+  Uso: edite as variáveis abaixo e aperte F5 no ISE.
 #>
-[CmdletBinding()]
-param(
-    [string]$Grupo,                 # nome ou ObjectId do grupo
-    [switch]$SomenteValidarApi
-)
+
+# =====================================================================
+#  VARIÁVEIS — edite só aqui
+# =====================================================================
+$GrupoConsulta = "9c4eb577-f2d9-4a18-99f5-20c1352abcfb"   # nome ou ObjectId do grupo que será analisado
+$GrupoDestino  = ""                                       # nome ou ObjectId do grupo que recebe os desatualizados ("" = não alimenta)
+
+$Simular                 = $true    # $true = só mostra o que faria no destino | $false = aplica
+$RemoverQuemAtualizou    = $false   # $true = tira do destino quem já está atualizado
+$SomenteValidarApi       = $false   # $true = só testa a API da Adobe e para
+
+# =====================================================================
 
 $ErrorActionPreference = "Stop"
 
-# =====================================================================
-#  CONFIGURAÇÃO — edite só aqui
-# =====================================================================
 function Get-ScriptConfig {
+    $escrita = $GrupoDestino -and -not $Simular
     [pscustomobject]@{
         AdobeApi   = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
         # Regex do nome do app no inventário do Intune
@@ -39,7 +44,8 @@ function Get-ScriptConfig {
         # Regex do que NÃO é Reader (evita contar o Pro/Standard antigo)
         ExcluirApp = '\bPro\b|Standard|Customization|Language Pack|Update'
         PastaSaida = Join-Path $env:USERPROFILE "Desktop"
-        Scopes     = @("DeviceManagementManagedDevices.Read.All", "GroupMember.Read.All", "Device.Read.All")
+        Scopes     = @("DeviceManagementManagedDevices.Read.All", "Device.Read.All",
+                       $(if ($escrita) { "GroupMember.ReadWrite.All" } else { "GroupMember.Read.All" }))
     }
 }
 
@@ -172,10 +178,10 @@ function Get-EntraGroup {
     param([Parameter(Mandatory)] [string]$Grupo)
 
     if ($Grupo -match '^[0-9a-fA-F-]{36}$') {
-        return Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/groups/$Grupo`?`$select=id,displayName" -OutputType PSObject
+        return Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/groups/$Grupo`?`$select=id,displayName,groupTypes,onPremisesSyncEnabled" -OutputType PSObject
     }
     $nome = $Grupo -replace "'", "''"
-    $g = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups?`$filter=displayName eq '$nome'&`$select=id,displayName")
+    $g = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups?`$filter=displayName eq '$nome'&`$select=id,displayName,groupTypes,onPremisesSyncEnabled")
     if ($g.Count -eq 0) { throw "Grupo '$Grupo' não encontrado." }
     if ($g.Count -gt 1) { throw "Mais de um grupo com o nome '$Grupo'. Use o ObjectId." }
     $g[0]
@@ -202,6 +208,112 @@ function Get-IntuneWindowsDevices {
         }
     }
     $mapa
+}
+
+function Get-GroupDirectDeviceIds {
+    # membros DIRETOS do tipo dispositivo (ObjectId do Entra)
+    param([Parameter(Mandatory)] [string]$GroupId)
+
+    $uri = "https://graph.microsoft.com/v1.0/groups/$GroupId/members/microsoft.graph.device?`$select=id&`$top=999"
+    $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($m in (Invoke-GraphPaged -Uri $uri)) { [void]$set.Add($m.id) }
+    , $set
+}
+
+function Assert-GrupoEditavel {
+    param([Parameter(Mandatory)] $Grupo)
+
+    if ($Grupo.groupTypes -contains 'DynamicMembership') {
+        throw "O grupo de destino '$($Grupo.displayName)' é dinâmico. Use um grupo atribuído (assigned)."
+    }
+    if ($Grupo.onPremisesSyncEnabled) {
+        throw "O grupo de destino '$($Grupo.displayName)' vem do AD on-premises e não pode ser alterado pelo Graph."
+    }
+}
+
+# =====================================================================
+#  BULK — adicionar e remover membros
+# =====================================================================
+function Add-DevicesToGroupBulk {
+    # PATCH /groups/{id} com members@odata.bind: até 20 membros por requisição
+    param(
+        [Parameter(Mandatory)] [string]$GroupId,
+        [Parameter(Mandatory)] [string[]]$ObjectIds
+    )
+
+    $ok = 0; $erros = [System.Collections.Generic.List[string]]::new()
+
+    for ($i = 0; $i -lt $ObjectIds.Count; $i += 20) {
+        $lote = @($ObjectIds[$i..([Math]::Min($i + 19, $ObjectIds.Count - 1))])
+        Write-Progress -Activity "Adicionando ao grupo de destino" -Status "$([Math]::Min($i + 20, $ObjectIds.Count)) de $($ObjectIds.Count)" `
+            -PercentComplete ([int](([Math]::Min($i + 20, $ObjectIds.Count) / $ObjectIds.Count) * 100))
+
+        $body = @{ 'members@odata.bind' = @($lote | ForEach-Object { "https://graph.microsoft.com/v1.0/directoryObjects/$_" }) } |
+                ConvertTo-Json -Depth 3
+
+        $feito = $false
+        for ($t = 1; $t -le 3 -and -not $feito; $t++) {
+            try {
+                Invoke-MgGraphRequest -Method PATCH -Uri "https://graph.microsoft.com/v1.0/groups/$GroupId" `
+                    -Body $body -ContentType "application/json" | Out-Null
+                $ok += $lote.Count; $feito = $true
+            } catch {
+                if ($_.Exception.Message -match '429|TooManyRequests' -and $t -lt 3) {
+                    Start-Sleep -Seconds (10 * $t); continue
+                }
+                # lote falhou (ex.: um já era membro): tenta um a um
+                foreach ($id in $lote) {
+                    try {
+                        $b = @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$id" } | ConvertTo-Json
+                        Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/groups/$GroupId/members/`$ref" `
+                            -Body $b -ContentType "application/json" | Out-Null
+                        $ok++
+                    } catch {
+                        if ($_.Exception.Message -match 'already exist') { $ok++ }
+                        else { $erros.Add("$id : $($_.Exception.Message)") }
+                    }
+                }
+                $feito = $true
+            }
+        }
+    }
+    Write-Progress -Activity "Adicionando ao grupo de destino" -Completed
+    [pscustomobject]@{ Sucesso = $ok; Erros = $erros }
+}
+
+function Remove-DevicesFromGroupBulk {
+    # DELETE /groups/{id}/members/{id}/$ref em $batch de 20
+    param(
+        [Parameter(Mandatory)] [string]$GroupId,
+        [Parameter(Mandatory)] [string[]]$ObjectIds
+    )
+
+    $ok = 0; $erros = [System.Collections.Generic.List[string]]::new()
+    $pendentes = @($ObjectIds)
+
+    for ($t = 1; $t -le 3 -and $pendentes.Count -gt 0; $t++) {
+        $retry = [System.Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $pendentes.Count; $i += 20) {
+            $lote = @($pendentes[$i..([Math]::Min($i + 19, $pendentes.Count - 1))])
+            $reqs = for ($k = 0; $k -lt $lote.Count; $k++) {
+                @{ id = "$k"; method = "DELETE"; url = "/groups/$GroupId/members/$($lote[$k])/`$ref" }
+            }
+            $body = @{ requests = @($reqs) } | ConvertTo-Json -Depth 4
+            $r = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/`$batch" `
+                 -Body $body -ContentType "application/json" -OutputType PSObject
+
+            foreach ($resp in $r.responses) {
+                $id = $lote[[int]$resp.id]
+                if ($resp.status -in 204, 404) { $ok++ }
+                elseif ($resp.status -eq 429) { $retry.Add($id) }
+                else { $erros.Add("$id : HTTP $($resp.status)") }
+            }
+        }
+        $pendentes = @($retry)
+        if ($pendentes.Count) { Start-Sleep -Seconds (10 * $t) }
+    }
+    foreach ($id in $pendentes) { $erros.Add("$id : limite de requisições (429)") }
+    [pscustomobject]@{ Sucesso = $ok; Erros = $erros }
 }
 
 # =====================================================================
@@ -232,12 +344,20 @@ try {
     if ($SomenteValidarApi) { return }
     if (-not $latest) { Write-Host "Sem a versão de referência não dá para comparar. Encerrando." -ForegroundColor Red; return }
 
-    if (-not $Grupo) { $Grupo = Read-Host "`nNome ou ObjectId do grupo" }
-    if (-not $Grupo) { return }
+    if (-not $GrupoConsulta) { Write-Host "Preencha `$GrupoConsulta no topo do script." -ForegroundColor Red; return }
 
     Connect-GraphSeNecessario -Scopes $cfg.Scopes
 
-    $g = Get-EntraGroup -Grupo $Grupo
+    # valida o destino ANTES de gastar tempo com a consulta
+    $dest = $null
+    if ($GrupoDestino) {
+        $dest = Get-EntraGroup -Grupo $GrupoDestino
+        Assert-GrupoEditavel -Grupo $dest
+        Write-Host "Grupo de destino: $($dest.displayName)" -ForegroundColor Cyan
+    }
+
+    $g = Get-EntraGroup -Grupo $GrupoConsulta
+    if ($dest -and $dest.id -eq $g.id) { throw "O grupo de destino não pode ser o mesmo grupo de consulta." }
     Write-Host "Grupo: $($g.displayName)" -ForegroundColor Cyan
 
     $membros = Get-GroupDevices -GroupId $g.id
@@ -261,6 +381,7 @@ try {
     $relatorio = foreach ($p in $pares) {
         $linha = [ordered]@{
             Dispositivo     = $p.Entra.displayName
+            EntraObjectId   = $p.Entra.id
             Usuario         = $null
             UltimoSync      = $null
             Status          = $null
@@ -318,6 +439,40 @@ try {
     $csv = Join-Path $cfg.PastaSaida $nomeArq
     $relatorio | Export-Csv -Path $csv -NoTypeInformation -Delimiter ";" -Encoding UTF8
     Write-Host "Relatório completo: $csv" -ForegroundColor Green
+
+    # ---- Alimenta o grupo de destino ----
+    if ($dest) {
+        Write-Host "`n===== GRUPO DE DESTINO - $($dest.displayName) =====" -ForegroundColor Cyan
+        $atuais = Get-GroupDirectDeviceIds -GroupId $dest.id
+
+        $adicionar = @($desat | Where-Object { -not $atuais.Contains($_.EntraObjectId) })
+        $remover   = if ($RemoverQuemAtualizou) {
+            @($relatorio | Where-Object { $_.Status -eq 'Atualizado' -and $atuais.Contains($_.EntraObjectId) })
+        } else { @() }
+
+        Write-Host "Membros atuais (dispositivos): $($atuais.Count)"
+        Write-Host "Desatualizados já no destino:  $($desat.Count - $adicionar.Count)"
+        Write-Host "A adicionar:                   $($adicionar.Count)" -ForegroundColor Yellow
+        if ($RemoverQuemAtualizou) { Write-Host "A remover (já atualizados):    $($remover.Count)" -ForegroundColor Yellow }
+
+        if ($Simular) {
+            if ($adicionar) { Write-Host "`nSeriam adicionados (até 20):"; $adicionar | Select-Object -First 20 Dispositivo, VersaoInstalada | Format-Table -AutoSize | Out-Host }
+            if ($remover)   { Write-Host "Seriam removidos (até 20):";     $remover   | Select-Object -First 20 Dispositivo, VersaoInstalada | Format-Table -AutoSize | Out-Host }
+            Write-Host "SIMULAÇÃO: nada foi alterado. Troque `$Simular para `$false para aplicar." -ForegroundColor Yellow
+        } else {
+            if ($adicionar) {
+                $r = Add-DevicesToGroupBulk -GroupId $dest.id -ObjectIds @($adicionar.EntraObjectId)
+                Write-Host "Adicionados: $($r.Sucesso)" -ForegroundColor Green
+                $r.Erros | ForEach-Object { Write-Host "  ERRO $_" -ForegroundColor Red }
+            }
+            if ($remover) {
+                $r = Remove-DevicesFromGroupBulk -GroupId $dest.id -ObjectIds @($remover.EntraObjectId)
+                Write-Host "Removidos: $($r.Sucesso)" -ForegroundColor Green
+                $r.Erros | ForEach-Object { Write-Host "  ERRO $_" -ForegroundColor Red }
+            }
+            if (-not $adicionar -and -not $remover) { Write-Host "Nada a alterar no destino." -ForegroundColor Green }
+        }
+    }
 }
 catch {
     Write-Host "Erro: $($_.Exception.Message)" -ForegroundColor Red

@@ -98,32 +98,44 @@ Por padrão o script autentica com o seu usuário (o tenant vem da própria cont
 
 ## Relatório por grupo
 
-`Get-AdobeReaderGroupReport.ps1` mostra, para os dispositivos de um grupo do Entra ID, quais têm o Reader e quais estão desatualizados.
+`Get-AdobeReaderGroupReport.ps1` mostra, para os dispositivos de um grupo do Entra ID, quais têm o Reader e quais estão desatualizados, e pode colocar os desatualizados num grupo de destino.
 
 1. Valida a API da Adobe (`rdc.adobe.io`) e obtém a última versão
-2. Lê os dispositivos do grupo (inclui grupos aninhados)
-3. Cruza com os dispositivos gerenciados do Intune (`azureADDeviceId`) e consulta os **apps detectados** de cada um, em lotes de 20 via Graph `$batch` (com nova tentativa em caso de 429)
+2. Lê os dispositivos do grupo de consulta (inclui grupos aninhados)
+3. Cruza com os dispositivos gerenciados do Intune (`azureADDeviceId`) e consulta os **apps detectados** de cada um, em lotes de 20 via Graph `$batch`
 4. Classifica cada máquina: `Atualizado`, `Desatualizado`, `Sem Reader`, `Fora do Intune` ou `Erro na consulta`
 5. Mostra o resumo por status e por versão e exporta um CSV completo na Área de Trabalho
+6. Opcional: adiciona os desatualizados no **grupo de destino** em bulk (`members@odata.bind`, 20 por requisição) e, se ativado, remove do destino quem já atualizou (`$batch`)
+
+### Configuração
+
+Tudo fica em variáveis no topo do script:
+
+```powershell
+$GrupoConsulta = "<nome ou ObjectId>"   # grupo analisado
+$GrupoDestino  = ""                     # recebe os desatualizados ("" = não alimenta)
+
+$Simular              = $true    # $true = só mostra o que faria no destino
+$RemoverQuemAtualizou = $false   # $true = tira do destino quem já atualizou
+$SomenteValidarApi    = $false   # $true = só testa a API da Adobe
+```
+
+Abra no PowerShell ISE, ajuste as variáveis e aperte **F5**.
+
+O grupo de destino precisa ser **atribuído** (assigned) e de nuvem. Grupos dinâmicos ou sincronizados do AD são recusados.
+A remoção só considera dispositivos do grupo de consulta classificados como `Atualizado`. Outros membros do destino nunca são removidos.
 
 ### Pré-requisitos
 
 - Módulo `Microsoft.Graph.Authentication`
-- Permissões delegadas: `DeviceManagementManagedDevices.Read.All`, `GroupMember.Read.All`, `Device.Read.All`
+- Permissões delegadas: `DeviceManagementManagedDevices.Read.All`, `Device.Read.All`, `GroupMember.Read.All`
+  (`GroupMember.ReadWrite.All` quando `$Simular = $false` e há grupo de destino)
 
-### Uso
+### Observações do relatório
 
-```powershell
-# Só valida a API da Adobe
-.\reporting\Get-AdobeReaderGroupReport.ps1 -SomenteValidarApi
-
-# Relatório de um grupo (nome ou ObjectId)
-.\reporting\Get-AdobeReaderGroupReport.ps1 -Grupo "GRP-Intune-Windows-Piloto"
-```
-
-O filtro do nome do app fica em `Get-ScriptConfig` (`FiltroApp` / `ExcluirApp`). Confira a coluna `AppDetectado` do CSV no primeiro uso.
-O inventário de apps detectados do Intune não é em tempo real: uma máquina recém-atualizada pode aparecer como desatualizada até o próximo inventário.
-Grupos com usuários não são suportados; apenas membros do tipo dispositivo entram no relatório.
+- O filtro do nome do app fica em `Get-ScriptConfig` (`FiltroApp` / `ExcluirApp`). Confira a coluna `AppDetectado` do CSV no primeiro uso.
+- O inventário de apps detectados do Intune não é em tempo real: uma máquina recém-atualizada pode aparecer como desatualizada até o próximo inventário.
+- Apenas membros do tipo dispositivo entram no relatório.
 
 ## Observações
 

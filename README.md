@@ -22,20 +22,11 @@ Em um parque de dezenas de milhares de estações, o Reader tinha três camadas 
 
 ## A solução
 
-Um ciclo em que cada peça tem um papel e alimenta a seguinte:
+Um ciclo fechado em que cada peça tem um papel e alimenta a seguinte. Quando as exceções são resolvidas, o parque fica em dia e o ciclo recomeça sozinho na próxima versão:
 
-```mermaid
-flowchart LR
-    A[Adobe publica<br/>nova versão] --> B[Empacotamento<br/>cria o patch no Intune]
-    A --> C[ARM atualiza<br/>onde consegue]
-    B --> D[Anel 0: piloto<br/>imediato]
-    D --> E[Anel 1: All Devices<br/>após 7 dias]
-    C --> F[Remediation<br/>audita diariamente]
-    E --> F
-    F --> G[Relatório<br/>separa exceções com motivo]
-    G --> H[Pacote completo<br/>reinstala o padrão]
-    H --> F
-```
+<p align="center">
+  <img src="docs/img/ciclo.svg" alt="Ciclo de atualização: Adobe publica, empacotamento, entrega em anéis, Remediation, relatório, pacote completo e de volta ao início" width="680">
+</p>
 
 | Quando | Quem age | O que acontece |
 |---|---|---|

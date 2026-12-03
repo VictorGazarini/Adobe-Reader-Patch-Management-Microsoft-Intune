@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="690" viewBox="0 0 800 690" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<title>Ciclo de atualização do Adobe Reader</title>
+<circle cx="400" cy="345" r="250" fill="none" stroke="#8A8F98" stroke-width="5"/>
+<g transform="translate(525.0,128.5) rotate(30)"><polygon points="-13,-12 13,0 -13,12" fill="#8A8F98"/></g>
+<g transform="translate(650.0,345.0) rotate(90)"><polygon points="-13,-12 13,0 -13,12" fill="#8A8F98"/></g>
+<g transform="translate(525.0,561.5) rotate(150)"><polygon points="-13,-12 13,0 -13,12" fill="#8A8F98"/></g>
+<g transform="translate(275.0,561.5) rotate(210)"><polygon points="-13,-12 13,0 -13,12" fill="#8A8F98"/></g>
+<g transform="translate(150.0,345.0) rotate(270)"><polygon points="-13,-12 13,0 -13,12" fill="#8A8F98"/></g>
+<g transform="translate(275.0,128.5) rotate(330)"><polygon points="-13,-12 13,0 -13,12" fill="#8A8F98"/></g>
+<rect x="295.0" y="59.0" width="210" height="72" rx="14" fill="#0B5CAD"/>
+<text x="400.0" y="89.0" text-anchor="middle" font-size="19" font-weight="600" fill="#FFFFFF">1. Adobe publica</text>
+<text x="400.0" y="114.0" text-anchor="middle" font-size="14.5" fill="#E8F0FA">versão nova (API)</text>
+<rect x="511.5" y="184.0" width="210" height="72" rx="14" fill="#0B5CAD"/>
+<text x="616.5" y="214.0" text-anchor="middle" font-size="19" font-weight="600" fill="#FFFFFF">2. Empacotamento</text>
+<text x="616.5" y="239.0" text-anchor="middle" font-size="14.5" fill="#E8F0FA">cria o patch no Intune</text>
+<rect x="511.5" y="434.0" width="210" height="72" rx="14" fill="#0B5CAD"/>
+<text x="616.5" y="464.0" text-anchor="middle" font-size="19" font-weight="600" fill="#FFFFFF">3. Entrega em anéis</text>
+<text x="616.5" y="489.0" text-anchor="middle" font-size="14.5" fill="#E8F0FA">ARM · piloto · All Devices</text>
+<rect x="295.0" y="559.0" width="210" height="72" rx="14" fill="#0B5CAD"/>
+<text x="400.0" y="589.0" text-anchor="middle" font-size="19" font-weight="600" fill="#FFFFFF">4. Remediation</text>
+<text x="400.0" y="614.0" text-anchor="middle" font-size="14.5" fill="#E8F0FA">audita todo dia</text>
+<rect x="78.5" y="434.0" width="210" height="72" rx="14" fill="#C2550A"/>
+<text x="183.5" y="464.0" text-anchor="middle" font-size="19" font-weight="600" fill="#FFFFFF">5. Relatório</text>
+<text x="183.5" y="489.0" text-anchor="middle" font-size="14.5" fill="#E8F0FA">isola exceções + motivo</text>
+<rect x="78.5" y="184.0" width="210" height="72" rx="14" fill="#C2550A"/>
+<text x="183.5" y="214.0" text-anchor="middle" font-size="19" font-weight="600" fill="#FFFFFF">6. Pacote completo</text>
+<text x="183.5" y="239.0" text-anchor="middle" font-size="14.5" fill="#E8F0FA">reinstala o padrão</text>
+<circle cx="400" cy="345" r="105" fill="#F2F5F9" stroke="#8A8F98" stroke-width="2"/>
+<text x="400" y="331" text-anchor="middle" font-size="22" font-weight="700" fill="#1F2933">Ciclo</text>
+<text x="400" y="359" text-anchor="middle" font-size="18" font-weight="600" fill="#1F2933">auto-sustentável</text>
+<text x="400" y="385" text-anchor="middle" font-size="13.5" fill="#52606D">sem versão fixa no código</text>
+</svg>

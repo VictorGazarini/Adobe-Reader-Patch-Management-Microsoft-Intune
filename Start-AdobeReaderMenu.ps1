@@ -6,7 +6,8 @@
   Porta de entrada única da solução. Mostra um painel de situação e chama
   os scripts do repositório com os parâmetros da configuração:
 
-    packaging\New-AdobeReaderIntunePackage.ps1   (cria o pacote e os anéis)
+    packaging\New-AdobeReaderIntunePackage.ps1   (cria o pacote de patch e os anéis)
+    packaging\New-AdobeReaderFullPackage.ps1     (cria o pacote completo: exceções e máquinas novas)
     reporting\Get-AdobeReaderGroupReport.ps1     (relatório e grupos)
 
   O menu só ORQUESTRA: toda a lógica fica nos scripts, que continuam
@@ -28,6 +29,7 @@ $Raiz = $PSScriptRoot
 
 $Scripts = @{
     Pacote    = Join-Path $Raiz "packaging\New-AdobeReaderIntunePackage.ps1"
+    Completo  = Join-Path $Raiz "packaging\New-AdobeReaderFullPackage.ps1"
     Relatorio = Join-Path $Raiz "reporting\Get-AdobeReaderGroupReport.ps1"
 }
 
@@ -278,6 +280,37 @@ function Invoke-CriarPacote {
     & $Scripts.Pacote @params
 }
 
+function Invoke-CriarCompleto {
+    param($Cfg)
+
+    $c = $Cfg.Completo
+    if (-not $c.Origem) {
+        Write-Host "Defina Completo.Origem (pasta com AcroRead.msi e AcroRead.mst) na configuração." -ForegroundColor Red
+        return
+    }
+
+    $params = @{
+        SourceDir   = $c.Origem
+        Language    = $Cfg.Adobe.Language
+        ProductCode = $c.ProductCode
+        WorkDir     = $Cfg.Pacote.WorkDir
+    }
+    if ($c.LogDir)    { $params.LogDir    = $c.LogDir }
+    if ($c.MarkerKey) { $params.MarkerKey = $c.MarkerKey }
+
+    $grupos = @($c.GruposAlvo | Where-Object { $_ })
+    if ($grupos) {
+        Connect-GraphLeitura
+        $params.TargetGroupIds = @($grupos | ForEach-Object { Resolve-GrupoId -Grupo $_ })
+        $msg = "Criar o pacote COMPLETO (base + MSP mais recente) e atribuir como Required a: $($grupos -join ', ')."
+    } else {
+        $msg = "Criar o pacote COMPLETO (base + MSP mais recente) SEM atribuições."
+    }
+    if (-not (Confirm-Acao $msg)) { Write-Host "Cancelado."; return }
+
+    & $Scripts.Completo @params
+}
+
 function Invoke-Relatorio {
     param($Cfg, [bool]$Aplicar)
 
@@ -334,7 +367,8 @@ while ($true) {
     Write-Host ""
     Write-Host "----------------------------------------------------------" -ForegroundColor DarkGray
     Write-Host "[1] Atualizar painel"
-    Write-Host "[2] Criar pacote da versão nova (anéis)"
+    Write-Host "[2] Criar pacote de patch da versão nova (anéis)"
+    Write-Host "[7] Criar pacote completo (exceções / máquinas novas)"
     Write-Host "[3] Relatório de um grupo (simulação)"
     Write-Host "[4] Relatório e atualizar grupos (aplica)"
     Write-Host "[5] Testar API da Adobe"
@@ -346,6 +380,7 @@ while ($true) {
         switch ($op) {
             '1' { $cfg = Get-MenuConfig; Show-Painel -Cfg $cfg }
             '2' { Invoke-CriarPacote -Cfg $cfg }
+            '7' { Invoke-CriarCompleto -Cfg $cfg }
             '3' { Invoke-Relatorio -Cfg $cfg -Aplicar $false }
             '4' { Invoke-Relatorio -Cfg $cfg -Aplicar $true }
             '5' {

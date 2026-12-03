@@ -26,6 +26,15 @@
         WorkDir = 'C:\Temp\AdobeReaderPkg'         # pasta de download e empacotamento
     }
 
+    # Pacote COMPLETO (base + MSP): exceções e máquinas novas
+    Completo = @{
+        Origem       = ''    # pasta com a base: AcroRead.msi, AcroRead.mst, Data1.cab... (ex.: \\servidor\origem\AdobeReaderBase)
+        ProductCode  = '{AC76BA86-7AD7-1046-7B44-AC0F074E4100}'   # Reader DC pt-BR (usado na detecção e na remoção)
+        GruposAlvo   = @()   # nomes ou ObjectIds que recebem como Required (ex.: o grupo de exceções)
+        LogDir       = ''    # pasta de log no endpoint ('' = logs do Intune)
+        MarkerKey    = ''    # chave do marcador no registro ('' = não grava)
+    }
+
     # Relatório
     Relatorio = @{
         GrupoConsulta        = ''        # grupo analisado por padrão

@@ -3,6 +3,7 @@
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE?logo=powershell&logoColor=white)
 ![Microsoft Intune](https://img.shields.io/badge/Microsoft%20Intune-Win32%20%7C%20Remediations-0078D4?logo=microsoft&logoColor=white)
 ![Microsoft Graph](https://img.shields.io/badge/Microsoft%20Graph-API-0078D4?logo=microsoft&logoColor=white)
+![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 
 **English** | [Português (Brasil)](README.pt-BR.md)
 
@@ -110,3 +111,9 @@ Detailed documentation (in Portuguese):
 - The patch must match the installation (architecture and language). The default is 32-bit, single-language Reader (`x86` / `Single`).
 - **Next:** non-interactive authentication (certificate or managed identity) to schedule packaging and reporting, closing the loop without manual intervention.
 - **Later:** generalize the lifecycle to other third-party applications.
+
+## License
+
+Copyright (C) 2026 Victor Gazarini
+
+Licensed under the [GNU General Public License v3.0](LICENSE). Anyone may use, study, modify and redistribute this project, provided that derivative works are also distributed under the GPL-3.0 with their source code available, so the project and its derivatives remain open source.

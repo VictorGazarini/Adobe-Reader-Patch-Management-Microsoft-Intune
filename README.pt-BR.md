@@ -3,6 +3,7 @@
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE?logo=powershell&logoColor=white)
 ![Microsoft Intune](https://img.shields.io/badge/Microsoft%20Intune-Win32%20%7C%20Remediations-0078D4?logo=microsoft&logoColor=white)
 ![Microsoft Graph](https://img.shields.io/badge/Microsoft%20Graph-API-0078D4?logo=microsoft&logoColor=white)
+![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 
 [English](README.md) | **Português (Brasil)**
 
@@ -111,3 +112,9 @@ Remediation         : 18240 OK | 312 com problema | 290 corrigidos | 9 Recurred
 - O patch precisa bater com a instalação (arquitetura e idioma). O padrão é Reader 32 bits pt-BR (`x86` / `Single`).
 - **Próximo passo:** autenticação não interativa (certificado ou managed identity) para agendar empacotamento e relatório, fechando o ciclo sem intervenção.
 - **Depois:** abstrair o ciclo para outros aplicativos de terceiros.
+
+## Licença
+
+Copyright (C) 2026 Victor Gazarini
+
+Distribuído sob a [GNU General Public License v3.0](LICENSE). Qualquer pessoa pode usar, estudar, modificar e redistribuir o projeto, desde que trabalhos derivados também sejam distribuídos sob a GPL-3.0 com o código-fonte disponível, de forma que o projeto e seus derivados permaneçam open source.

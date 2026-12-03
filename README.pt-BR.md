@@ -28,7 +28,7 @@ Em parques de dezenas de milhares de estações, o Reader costuma contar com uma
 Um ciclo fechado em que cada peça tem um papel e alimenta a seguinte. Quando as exceções são resolvidas, o parque fica em dia e o ciclo recomeça sozinho na próxima versão:
 
 <p align="center">
-  <img src="docs/img/ciclo.svg" alt="Ciclo de atualização: Adobe publica, empacotamento, entrega em anéis, Remediation, relatório, pacote completo e de volta ao início" width="680">
+  <img src="docs/img/ciclo.svg" alt="Ciclo de atualização: Adobe publica, empacotamento, entrega em anéis, Remediation, relatório, pacote completo e de volta ao início" width="760">
 </p>
 
 | Quando | Quem age | O que acontece |
@@ -91,6 +91,7 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred
 
 ## Documentação (em inglês)
 
+- [Arquitetura](docs/architecture.md)
 - [Menu e configuração](docs/menu-and-configuration.md)
 - [Remediation: detecção e remediação](docs/remediation.md)
 - [Empacotamento: patch e pacote completo](docs/packaging.md)

@@ -28,7 +28,7 @@ In fleets of tens of thousands of endpoints, Adobe Reader is typically covered b
 A closed loop in which each component has a single responsibility and feeds the next one. Once exceptions are remediated the fleet is compliant, and the cycle restarts automatically with the next release.
 
 <p align="center">
-  <img src="docs/img/cycle.svg" alt="Update cycle: Adobe release, packaging, ring delivery, Remediation, reporting, full package and back to the start" width="680">
+  <img src="docs/img/cycle.svg" alt="Update cycle: Adobe release, packaging, ring delivery, Remediation, reporting, full package and back to the start" width="760">
 </p>
 
 | When | Component | What happens |
@@ -91,6 +91,7 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred
 
 ## Documentation
 
+- [Architecture](docs/architecture.md)
 - [Menu and configuration](docs/menu-and-configuration.md)
 - [Remediation: detection and remediation](docs/remediation.md)
 - [Packaging: patch and full package](docs/packaging.md)

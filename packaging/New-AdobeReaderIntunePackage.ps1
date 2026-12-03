@@ -8,28 +8,40 @@
     - Idempotente: se a versao ja existir no Intune, nao faz nada
     - Cria o app com comando de instalacao, regra de deteccao e requisitos
     - Supersedence (Update) sobre o pacote anterior, mantendo a cadeia curta
-    - Atribuicao e limpeza de pacotes antigos sao opcionais
+    - Implantacao em aneis:
+        Anel 0 (piloto)   : Required, disponivel na hora
+        Anel 1 (parque)   : Required para All Devices (piloto excluido),
+                            disponivel apos -RingDelayDays (janela para o ARM atualizar sozinho)
+    - Remove as atribuicoes do pacote anterior (o novo ja o substitui)
+    - Limpeza de pacotes antigos e opcional
 .EXAMPLE
+    # So cria o pacote (sem atribuir)
     .\New-AdobeReaderIntunePackage.ps1
 .EXAMPLE
-    .\New-AdobeReaderIntunePackage.ps1 -GroupId "<group-id>"
+    # Cria e implanta em aneis: piloto na hora, parque apos 7 dias
+    .\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<group-id>"
 .EXAMPLE
-    # Reader 32 bits instalado a partir de um pacote de idioma unico (ex.: pt-BR)
-    .\New-AdobeReaderIntunePackage.ps1 -Arch x86 -Language Single
+    # Reader 64 bits MUI
+    .\New-AdobeReaderIntunePackage.ps1 -Arch x64 -Language MUI
 #>
 param(
+    # Padrao do parque: Reader 32 bits de idioma unico (pt-BR)
     [ValidateSet('x64','x86')]
-    [string]$Arch       = 'x64',
+    [string]$Arch       = 'x86',
     # MUI = instalacao multilingue | Single = idioma unico (ex.: pt-BR). Single so existe para x86.
     [ValidateSet('MUI','Single')]
-    [string]$Language   = 'MUI',
+    [string]$Language   = 'Single',
     # Padrao: "organizations" = o tenant vem da conta usada no login.
     [string]$TenantId   = "organizations",
     # Padrao: app "Microsoft Graph Command Line Tools", o mesmo usado pelo Connect-MgGraph.
     # Autentica com o seu usuario, sem precisar criar app registration.
     [string]$ClientId   = "14d82eec-204b-4c2f-b7e8-296a70dab67e",
     [string]$WorkDir    = "C:\Temp\AdobeReaderPkg",
-    [string]$GroupId    = "",        # opcional: ID do grupo para atribuir (required)
+    # Aneis. Sem -PilotGroupId o pacote e criado sem nenhuma atribuicao.
+    [string]$PilotGroupId   = "",    # ObjectId do grupo piloto (anel 0)
+    [int]$RingDelayDays     = 7,     # dias ate o parque receber (janela do ARM). Alinhar com a carencia da deteccao.
+    [int]$DeadlineDays      = 2,     # dias extras, apos a disponibilidade, ate o prazo final de instalacao
+    [switch]$NoAllDevices,           # so atribui ao piloto (nao cria o anel do parque)
     [switch]$CleanupOld              # opcional: apaga pacotes antigos, mantem os 2 ultimos
 )
 
@@ -155,6 +167,8 @@ $reqReader = New-IntuneWin32AppRequirementRuleFile -Existence `
     -DetectionType exists -Check32BitOn64System $false
 
 # --- 6) Cria o app no Intune ---
+# Log do msiexec na pasta de logs do Intune: sai junto no "Collect diagnostics"
+$msiLog = "C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\AdobeReaderMSP_$verNum.log"
 Write-Step "Enviando para o Intune (upload + commit)"
 
 $app = Add-IntuneWin32App -FilePath $pkg.Path `
@@ -167,7 +181,7 @@ $app = Add-IntuneWin32App -FilePath $pkg.Path `
     -DetectionRule $detection `
     -RequirementRule $requirement `
     -AdditionalRequirementRule $reqReader `
-    -InstallCommandLine "msiexec.exe /p `"$mspName`" /qn /norestart REBOOT=ReallySuppress" `
+    -InstallCommandLine "msiexec.exe /p `"$mspName`" /qn /norestart REBOOT=ReallySuppress /L*v `"$msiLog`"" `
     -UninstallCommandLine "cmd.exe /c exit 0"
 
 Write-Step "App criado: $($app.id)"
@@ -191,11 +205,40 @@ if ($previousApps.Count -gt 0) {
     Write-Host "Nenhuma versao anterior encontrada - sem supersedence."
 }
 
-# --- 8) Atribuicao opcional ---
-if ($GroupId) {
-    Add-IntuneWin32AppAssignmentGroup -Include -ID $app.id -GroupID $GroupId `
-        -Intent required -Notification showReboot
-    Write-Host "Atribuido ao grupo $GroupId"
+# --- 8) Aneis de implantacao ---
+if ($PilotGroupId) {
+    # Anel 0 - piloto: disponivel e com prazo imediatos
+    Add-IntuneWin32AppAssignmentGroup -Include -ID $app.id -GroupID $PilotGroupId `
+        -Intent required -Notification showReboot -DeliveryOptimizationPriority notConfigured
+    Write-Step "Anel 0 (piloto): $PilotGroupId - imediato"
+
+    if (-not $NoAllDevices) {
+        # Anel 1 - parque: so depois da janela do ARM. Horario local de cada maquina.
+        $available = (Get-Date).Date.AddDays($RingDelayDays).AddHours(8)
+        $deadline  = $available.AddDays($DeadlineDays)
+
+        Add-IntuneWin32AppAssignmentAllDevices -ID $app.id -Intent required -Notification showReboot `
+            -AvailableTime $available -DeadlineTime $deadline -UseLocalTime $true `
+            -DeliveryOptimizationPriority notConfigured
+
+        # O piloto ja recebeu no anel 0: excluido do anel do parque
+        Add-IntuneWin32AppAssignmentGroup -Exclude -ID $app.id -GroupID $PilotGroupId
+
+        Write-Step ("Anel 1 (All Devices): disponivel em {0:dd/MM/yyyy HH:mm}, prazo {1:dd/MM/yyyy HH:mm}" -f $available, $deadline)
+    }
+
+    # O pacote anterior foi substituido: tira as atribuicoes dele para nao ficarem
+    # dois Required ativos (maquinas antigas iriam instalar a versao anterior primeiro)
+    if ($previousApps.Count -gt 0) {
+        try {
+            Remove-IntuneWin32AppAssignment -ID $previousApps[0].id -ErrorAction Stop
+            Write-Step "Atribuicoes removidas de $($previousApps[0].displayName)"
+        } catch {
+            Write-Step "Nao foi possivel remover atribuicoes de $($previousApps[0].displayName): $($_.Exception.Message)"
+        }
+    }
+} else {
+    Write-Step "Sem -PilotGroupId: pacote criado SEM atribuicoes."
 }
 
 # --- 9) Limpeza opcional: mantem so o novo + o anterior ---

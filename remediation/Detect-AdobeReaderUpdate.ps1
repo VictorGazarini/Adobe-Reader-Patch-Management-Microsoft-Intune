@@ -10,7 +10,10 @@
     Executar como SYSTEM, 64 bits.
 #>
 
-$GraceDays  = 5    # dias que o ARM tem para atualizar sozinho apos nova versao
+# Dias ate a maquina ser considerada NAO CONFORME apos sair uma versao nova.
+# Alinhado com os aneis do empacotamento: RingDelayDays (7) + DeadlineDays (2) + 1 dia de folga.
+# Antes disso, quem atualiza e o ARM e, a partir do dia 7, o pacote Win32 do Intune.
+$GraceDays  = 10
 $MaxAgeDays = 45   # fallback offline: dias sem update
 $ApiUrl     = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
 $StateKey   = "HKLM:\SOFTWARE\IntuneRemediations\AdobeReaderUpdate"

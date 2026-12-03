@@ -8,10 +8,16 @@
   3. Cruza com os dispositivos gerenciados do Intune e consulta os apps
      detectados de cada um (Graph $batch, 20 por requisição).
   4. Classifica: Atualizado / Desatualizado / Sem Reader / Fora do Intune.
-  5. Mostra o resumo e exporta CSV.
-  6. (Opcional) Adiciona os DESATUALIZADOS num grupo de destino do Entra
-     via Graph $batch (20 operações por chamada, status por item, respeita
-     Retry-After) e, se ativado, remove do destino quem já atualizou.
+  5. Lê o status de instalação do pacote Win32 do patch (criado pelo
+     New-AdobeReaderIntunePackage.ps1) e marca as EXCEÇÕES: máquinas
+     desatualizadas em que o pacote falhou (com o código e o motivo)
+     ou que estão sem sync há muitos dias.
+  6. Mostra o resumo e exporta CSV.
+  7. (Opcional) Alimenta dois grupos do Entra via Graph $batch
+     (20 operações por chamada, status por item, respeita Retry-After):
+       - Desatualizados: todos abaixo da última versão (acompanhamento)
+       - Exceções: só quem precisa de ação humana
+     e, se ativado, remove de cada grupo quem não se encaixa mais.
 
   Inventário: por padrão usa o export AppInvRawData do Intune (uma única
   requisição para o tenant todo). Se o export falhar, cai para a consulta
@@ -29,12 +35,17 @@
 # =====================================================================
 #  VARIÁVEIS — edite só aqui
 # =====================================================================
-$GrupoConsulta = ""                                       # nome ou ObjectId do grupo que será analisado
-$GrupoDestino  = ""                                       # nome ou ObjectId do grupo que recebe os desatualizados ("" = não alimenta)
+$GrupoConsulta        = ""   # nome ou ObjectId do grupo que será analisado
+$GrupoDesatualizados  = ""   # recebe TODOS os desatualizados ("" = não alimenta)
+$GrupoExcecoes        = ""   # recebe só as EXCEÇÕES: pacote falhou ou sem sync ("" = não alimenta)
 
-$Simular                 = $true    # $true = só mostra o que faria no destino | $false = aplica
-$RemoverQuemAtualizou    = $false   # $true = tira do destino quem já está atualizado
+$Simular                 = $true    # $true = só mostra o que faria nos grupos | $false = aplica
+$RemoverQuemAtualizou    = $false   # $true = tira de cada grupo quem não se encaixa mais
 $SomenteValidarApi       = $false   # $true = só testa a API da Adobe e para
+
+$LerStatusPacote         = $true    # $true = lê o status de instalação do pacote Win32 do patch
+$PrefixoPacote           = "Adobe Acrobat Reader Update"   # início do nome do app criado pelo empacotamento
+$DiasSemSync             = 14       # desatualizado e sem sync há mais que isso = exceção
 
 $FonteInventario         = "Export" # "Export" = relatório AppInvRawData do Intune (rápido p/ volume massivo)
                                     # "PorDispositivo" = detectedApps de cada máquina via $batch
@@ -44,7 +55,7 @@ $FonteInventario         = "Export" # "Export" = relatório AppInvRawData do Int
 $ErrorActionPreference = "Stop"
 
 function Get-ScriptConfig {
-    $escrita = $GrupoDestino -and -not $Simular
+    $escrita = ($GrupoDesatualizados -or $GrupoExcecoes) -and -not $Simular
     [pscustomobject]@{
         AdobeApi   = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
         # Regex do nome do app no inventário do Intune
@@ -345,6 +356,49 @@ function Show-ErrosBatch {
     Write-Host "  Lista completa de erros: $arq" -ForegroundColor Yellow
 }
 
+function Sync-GrupoDestino {
+    # Adiciona/remove dispositivos de um grupo de destino. Só remove quem pertence ao
+    # grupo de consulta e foi classificado nesta execução: outros membros nunca são tocados.
+    param(
+        [Parameter(Mandatory)] $Grupo,
+        [Parameter(Mandatory)] [string]$Rotulo,
+        [object[]]$Entrar = @(),
+        [object[]]$Sair = @()
+    )
+
+    Write-Host "`n===== GRUPO $Rotulo - $($Grupo.displayName) =====" -ForegroundColor Cyan
+    $atuais = Get-GroupDirectDeviceIds -GroupId $Grupo.id
+
+    $adicionar = @($Entrar | Where-Object { -not $atuais.Contains($_.EntraObjectId) })
+    $remover = @()
+    if ($RemoverQuemAtualizou) {
+        $remover = @($Sair | Where-Object { $atuais.Contains($_.EntraObjectId) })
+    }
+
+    Write-Host "Membros atuais (dispositivos): $($atuais.Count)"
+    Write-Host "A adicionar:                   $($adicionar.Count)" -ForegroundColor Yellow
+    if ($RemoverQuemAtualizou) { Write-Host "A remover:                     $($remover.Count)" -ForegroundColor Yellow }
+
+    if ($Simular) {
+        if ($adicionar) { Write-Host "`nSeriam adicionados (até 20):"; $adicionar | Select-Object -First 20 Dispositivo, VersaoInstalada, MotivoExcecao | Format-Table -AutoSize | Out-Host }
+        if ($remover)   { Write-Host "Seriam removidos (até 20):";     $remover   | Select-Object -First 20 Dispositivo, VersaoInstalada | Format-Table -AutoSize | Out-Host }
+        Write-Host "SIMULAÇÃO: nada foi alterado. Troque `$Simular para `$false para aplicar." -ForegroundColor Yellow
+        return
+    }
+
+    if ($adicionar) {
+        $r = Invoke-GroupMembershipBatch -GroupId $Grupo.id -ObjectIds @($adicionar.EntraObjectId) -Operacao Adicionar
+        Write-Host "Adicionados: $($r.Sucesso) de $($r.Total) | Erros: $($r.Erros.Count)" -ForegroundColor Green
+        Show-ErrosBatch -Resultado $r -Pasta $cfg.PastaSaida -Prefixo "Adicionar_$Rotulo"
+    }
+    if ($remover) {
+        $r = Invoke-GroupMembershipBatch -GroupId $Grupo.id -ObjectIds @($remover.EntraObjectId) -Operacao Remover
+        Write-Host "Removidos: $($r.Sucesso) de $($r.Total) | Erros: $($r.Erros.Count)" -ForegroundColor Green
+        Show-ErrosBatch -Resultado $r -Pasta $cfg.PastaSaida -Prefixo "Remover_$Rotulo"
+    }
+    if (-not $adicionar -and -not $remover) { Write-Host "Nada a alterar." -ForegroundColor Green }
+}
+
 # =====================================================================
 #  INVENTÁRIO VIA EXPORT (AppInvRawData)
 # =====================================================================
@@ -406,6 +460,81 @@ function Get-AppInventoryExport {
 }
 
 # =====================================================================
+#  STATUS DO PACOTE WIN32 DO PATCH
+# =====================================================================
+function Get-PatchApp {
+    # Acha o app Win32 do patch da última versão (ou o mais novo, se ainda não existir)
+    param([Parameter(Mandatory)] [string]$Prefixo, [Parameter(Mandatory)] $Latest)
+
+    $p = $Prefixo -replace "'", "''"
+    $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=startswith(displayName,'$p')&`$select=id,displayName,displayVersion"
+    $apps = @(Invoke-GraphPaged -Uri $uri | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.win32LobApp' -or -not $_.'@odata.type' })
+    if (-not $apps) { return $null }
+
+    $exato = @($apps | Where-Object { $_.displayVersion -eq $Latest.Texto })
+    if ($exato.Count -gt 1) { Write-Host "Mais de um pacote para $($Latest.Texto): usando $($exato[0].displayName)" -ForegroundColor Yellow }
+    if ($exato) { return $exato[0] }
+
+    Write-Host "Nenhum pacote da versão $($Latest.Texto) no Intune. Usando o mais recente." -ForegroundColor Yellow
+    $apps | Sort-Object { try { [version]$_.displayVersion } catch { [version]'0.0' } } -Descending | Select-Object -First 1
+}
+
+function Get-PatchInstallStatus {
+    # Relatório de instalação por dispositivo do app (mesmo dado da aba "Device install status").
+    # Devolve hashtable IntuneDeviceId -> @{ Estado; Falhou; Hex; Motivo }
+    param([Parameter(Mandatory)] [string]$AppId)
+
+    $mapa = @{}
+    $skip = 0
+    $tmp  = Join-Path $env:TEMP ("AppStatus_" + [guid]::NewGuid() + ".json")
+    try {
+        do {
+            $body = @{ filter = "(ApplicationId eq '$AppId')"; skip = $skip; top = 50; orderBy = @() } | ConvertTo-Json
+            Invoke-MgGraphRequest -Method POST -Body $body -ContentType "application/json" -OutputFilePath $tmp `
+                -Uri "https://graph.microsoft.com/beta/deviceManagement/reports/getDeviceInstallStatusReport"
+            $r = Get-Content -Path $tmp -Raw -Encoding UTF8 | ConvertFrom-Json
+
+            # as colunas vêm no Schema; acha cada uma pelo nome, sem depender da ordem
+            $col = @{}
+            for ($i = 0; $i -lt $r.Schema.Count; $i++) { $col[$r.Schema[$i].Column] = $i }
+            $get = { param($row, [string[]]$nomes) foreach ($n in $nomes) { if ($col.ContainsKey($n)) { return $row[$col[$n]] } } }
+
+            foreach ($row in $r.Values) {
+                $id     = "$(& $get $row 'DeviceId')".ToLower()
+                $estado = "$(& $get $row 'AppInstallState_loc','InstallState_loc','InstallState','AppInstallState')"
+                $hex    = "$(& $get $row 'HexErrorCode')"
+                if (-not $hex) {
+                    $code = & $get $row 'ErrorCode'
+                    if ($code) { $hex = '0x{0:X8}' -f ([int64]$code -band [int64]4294967295) }   # cobre código negativo ou positivo
+                }
+                if ($hex -eq '0x00000000') { $hex = '' }
+                $falhou = $estado -match 'fail|falh|erro|error'
+                $mapa[$id] = [pscustomobject]@{ Estado = $estado; Falhou = $falhou; Hex = $hex; Motivo = Get-MotivoErro -Hex $hex }
+            }
+            $skip += @($r.Values).Count
+        } while (@($r.Values).Count -gt 0 -and $skip -lt [int]$r.TotalRowCount)
+    } finally {
+        Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "Status do pacote lido para $($mapa.Count) dispositivo(s)." -ForegroundColor Green
+    $mapa
+}
+
+function Get-MotivoErro {
+    # Traduz os códigos mais comuns do patch para uma ação
+    param([string]$Hex)
+    switch ($Hex.ToUpper()) {
+        ''           { '' }
+        '0X80070643' { '1603 - falha MSI (Reader aberto, reinício pendente ou cache MSI corrompido)' }
+        '0X8007066A' { '1642 - patch incompatível com a instalação (MUI, 64 bits ou outra trilha)' }
+        '0X80070652' { '1618 - outra instalação em andamento (Intune tenta de novo)' }
+        '0X80070BC2' { '3010 - instalado, aguardando reinício' }
+        '0X87D1041C' { 'Instalou mas não detectou (conferir regra de detecção/versão)' }
+        default      { "Erro $Hex" }
+    }
+}
+
+# =====================================================================
 #  4. CLASSIFICAÇÃO
 # =====================================================================
 function Get-ReaderFromDetectedApps {
@@ -437,16 +566,26 @@ try {
 
     Connect-GraphSeNecessario -Scopes $cfg.Scopes
 
-    # valida o destino ANTES de gastar tempo com a consulta
-    $dest = $null
-    if ($GrupoDestino) {
-        $dest = Get-EntraGroup -Grupo $GrupoDestino
-        Assert-GrupoEditavel -Grupo $dest
-        Write-Host "Grupo de destino: $($dest.displayName)" -ForegroundColor Cyan
+    # valida os destinos ANTES de gastar tempo com a consulta
+    $destDesat = $null; $destExc = $null
+    if ($GrupoDesatualizados) {
+        $destDesat = Get-EntraGroup -Grupo $GrupoDesatualizados
+        Assert-GrupoEditavel -Grupo $destDesat
+        Write-Host "Grupo de desatualizados: $($destDesat.displayName)" -ForegroundColor Cyan
+    }
+    if ($GrupoExcecoes) {
+        $destExc = Get-EntraGroup -Grupo $GrupoExcecoes
+        Assert-GrupoEditavel -Grupo $destExc
+        Write-Host "Grupo de exceções: $($destExc.displayName)" -ForegroundColor Cyan
+    }
+    if ($destDesat -and $destExc -and $destDesat.id -eq $destExc.id) {
+        throw "Os grupos de desatualizados e de exceções precisam ser diferentes."
     }
 
     $g = Get-EntraGroup -Grupo $GrupoConsulta
-    if ($dest -and $dest.id -eq $g.id) { throw "O grupo de destino não pode ser o mesmo grupo de consulta." }
+    if (($destDesat -and $destDesat.id -eq $g.id) -or ($destExc -and $destExc.id -eq $g.id)) {
+        throw "Os grupos de destino não podem ser o mesmo grupo de consulta."
+    }
     Write-Host "Grupo: $($g.displayName)" -ForegroundColor Cyan
 
     $membros = Get-GroupDevices -GroupId $g.id
@@ -479,6 +618,24 @@ try {
         if ($urls) { $respostas = Invoke-GraphBatch -Urls $urls }
     }
 
+    # ---- Status do pacote Win32 do patch ----
+    $statusPacote = @{}
+    $pacote = $null
+    if ($LerStatusPacote) {
+        try {
+            $pacote = Get-PatchApp -Prefixo $PrefixoPacote -Latest $latest
+            if ($pacote) {
+                Write-Host "Pacote do patch: $($pacote.displayName)" -ForegroundColor Cyan
+                $statusPacote = Get-PatchInstallStatus -AppId $pacote.id
+            } else {
+                Write-Host "Nenhum pacote '$PrefixoPacote*' encontrado no Intune. Exceções só por falta de sync." -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host "Não foi possível ler o status do pacote ($($_.Exception.Message)). Seguindo sem ele." -ForegroundColor Yellow
+        }
+    }
+    $limiteSync = (Get-Date).AddDays(-$DiasSemSync)
+
     $relatorio = foreach ($p in $pares) {
         $linha = [ordered]@{
             Dispositivo     = $p.Entra.displayName
@@ -489,6 +646,10 @@ try {
             VersaoInstalada = $null
             UltimaVersao    = $latest.Texto
             AppDetectado    = $null
+            PacoteStatus    = $null
+            PacoteErro      = $null
+            Excecao         = "Não"
+            MotivoExcecao   = $null
         }
 
         if (-not $p.Intune) {
@@ -519,6 +680,22 @@ try {
                     else                                  { $linha.Status = "Atualizado" }
                 }
             }
+
+            # ---- Status do pacote e exceções ----
+            $st = $statusPacote["$($p.Intune.id)".ToLower()]
+            if ($st) {
+                $linha.PacoteStatus = $st.Estado
+                $linha.PacoteErro   = $st.Hex
+            }
+            if ($linha.Status -eq "Desatualizado") {
+                if ($st -and $st.Falhou) {
+                    $linha.Excecao       = "Sim"
+                    $linha.MotivoExcecao = if ($st.Motivo) { $st.Motivo } else { "Pacote falhou ($($st.Estado))" }
+                } elseif ($p.Intune.lastSyncDateTime -and [datetime]$p.Intune.lastSyncDateTime -lt $limiteSync) {
+                    $linha.Excecao       = "Sim"
+                    $linha.MotivoExcecao = "Sem sync há mais de $DiasSemSync dias (desligada ou fora da rede)"
+                }
+            }
         }
         [pscustomobject]$linha
     }
@@ -537,9 +714,14 @@ try {
     }
 
     $desat = @($relatorio | Where-Object Status -eq 'Desatualizado')
-    if ($desat) {
-        Write-Host "Desatualizados (até 20):" -ForegroundColor Yellow
-        $desat | Select-Object -First 20 Dispositivo, VersaoInstalada, UltimoSync, Usuario | Format-Table -AutoSize | Out-Host
+    $exc   = @($relatorio | Where-Object Excecao -eq 'Sim')
+    Write-Host ("Desatualizados: {0} | Exceções (precisam de ação): {1}" -f $desat.Count, $exc.Count) -ForegroundColor Cyan
+    if ($exc) {
+        Write-Host "Exceções por motivo:" -ForegroundColor Yellow
+        $exc | Group-Object MotivoExcecao | Sort-Object Count -Descending |
+            Select-Object @{n = 'Motivo'; e = { $_.Name } }, Count | Format-Table -AutoSize | Out-Host
+        Write-Host "Exceções (até 20):" -ForegroundColor Yellow
+        $exc | Select-Object -First 20 Dispositivo, VersaoInstalada, PacoteErro, MotivoExcecao | Format-Table -AutoSize | Out-Host
     }
 
     # ---- Exporta ----
@@ -548,39 +730,18 @@ try {
     $relatorio | Export-Csv -Path $csv -NoTypeInformation -Delimiter ";" -Encoding UTF8
     Write-Host "Relatório completo: $csv" -ForegroundColor Green
 
-    # ---- Alimenta o grupo de destino ----
-    if ($dest) {
-        Write-Host "`n===== GRUPO DE DESTINO - $($dest.displayName) =====" -ForegroundColor Cyan
-        $atuais = Get-GroupDirectDeviceIds -GroupId $dest.id
-
-        $adicionar = @($desat | Where-Object { -not $atuais.Contains($_.EntraObjectId) })
-        $remover = @()
-        if ($RemoverQuemAtualizou) {
-            $remover = @($relatorio | Where-Object { $_.Status -eq 'Atualizado' -and $atuais.Contains($_.EntraObjectId) })
-        }
-
-        Write-Host "Membros atuais (dispositivos): $($atuais.Count)"
-        Write-Host "Desatualizados já no destino:  $($desat.Count - $adicionar.Count)"
-        Write-Host "A adicionar:                   $($adicionar.Count)" -ForegroundColor Yellow
-        if ($RemoverQuemAtualizou) { Write-Host "A remover (já atualizados):    $($remover.Count)" -ForegroundColor Yellow }
-
-        if ($Simular) {
-            if ($adicionar) { Write-Host "`nSeriam adicionados (até 20):"; $adicionar | Select-Object -First 20 Dispositivo, VersaoInstalada | Format-Table -AutoSize | Out-Host }
-            if ($remover)   { Write-Host "Seriam removidos (até 20):";     $remover   | Select-Object -First 20 Dispositivo, VersaoInstalada | Format-Table -AutoSize | Out-Host }
-            Write-Host "SIMULAÇÃO: nada foi alterado. Troque `$Simular para `$false para aplicar." -ForegroundColor Yellow
-        } else {
-            if ($adicionar) {
-                $r = Invoke-GroupMembershipBatch -GroupId $dest.id -ObjectIds @($adicionar.EntraObjectId) -Operacao Adicionar
-                Write-Host "Adicionados: $($r.Sucesso) de $($r.Total) | Erros: $($r.Erros.Count)" -ForegroundColor Green
-                Show-ErrosBatch -Resultado $r -Pasta $cfg.PastaSaida -Prefixo "Adicionar"
-            }
-            if ($remover) {
-                $r = Invoke-GroupMembershipBatch -GroupId $dest.id -ObjectIds @($remover.EntraObjectId) -Operacao Remover
-                Write-Host "Removidos: $($r.Sucesso) de $($r.Total) | Erros: $($r.Erros.Count)" -ForegroundColor Green
-                Show-ErrosBatch -Resultado $r -Pasta $cfg.PastaSaida -Prefixo "Remover"
-            }
-            if (-not $adicionar -and -not $remover) { Write-Host "Nada a alterar no destino." -ForegroundColor Green }
-        }
+    # ---- Alimenta os grupos de destino ----
+    if ($destDesat) {
+        # desatualizados: entra quem está abaixo da versão; sai quem atualizou
+        Sync-GrupoDestino -Grupo $destDesat -Rotulo "DESATUALIZADOS" `
+            -Entrar $desat `
+            -Sair @($relatorio | Where-Object Status -eq 'Atualizado')
+    }
+    if ($destExc) {
+        # exceções: entra quem precisa de ação; sai quem foi avaliado e não é mais exceção
+        Sync-GrupoDestino -Grupo $destExc -Rotulo "EXCEÇÕES" `
+            -Entrar $exc `
+            -Sair @($relatorio | Where-Object { $_.Excecao -eq 'Não' -and $_.Status -in 'Atualizado', 'Desatualizado' })
     }
 }
 catch {

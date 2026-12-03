@@ -8,7 +8,21 @@ Estratégia em **três camadas** para manter o Adobe Acrobat Reader DC atualizad
 | 2. Configuração | Perfil ADMX no Intune | Trava `bUpdater = 1` em `HKLM\SOFTWARE\Policies\Adobe\Acrobat Reader\DC\FeatureLockDown` |
 | 3. Auditoria e correção | Intune Remediation (este repositório) | Verifica diariamente versão e saúde do ARM, corrige o mecanismo e reporta |
 
-Para as máquinas que não se atualizam sozinhas, um script de empacotamento gera o patch (MSP) mais recente como app Win32 no Intune.
+Para as máquinas que não se atualizam sozinhas, um script de empacotamento gera o patch (MSP) mais recente como app Win32 no Intune e o implanta em anéis. Um relatório separa as exceções que precisam de ação.
+
+## Como as peças se encaixam
+
+Quando a Adobe publica uma versão nova:
+
+| Quando | Quem age | O que acontece |
+|---|---|---|
+| Dia 0 | ARM (Adobe) | Começa a atualizar sozinho onde alcança a Adobe |
+| Dia 0 | Empacotamento | Cria o pacote MSP no Intune. **Anel 0 (piloto)** recebe na hora |
+| Dia 7 | Intune | **Anel 1 (All Devices)** fica disponível; instala só onde a versão ainda é antiga (prazo: dia 9) |
+| Diário | Remediation | Audita cada máquina; só marca **não conforme** após 10 dias (ARM + Intune já tiveram a chance) |
+| Semanal | Relatório | Gera o CSV e coloca no grupo de **exceções** quem falhou de verdade, com o motivo |
+
+O ARM resolve quem ele consegue, o Intune entrega para o resto (inclusive máquinas sem acesso à Adobe, pois o conteúdo vem da Microsoft com Delivery Optimization) e só as exceções chegam até você.
 
 ## Estrutura
 
@@ -27,7 +41,7 @@ reporting/
 ### Detecção
 
 1. **Versão:** compara a versão instalada com a última publicada pela Adobe, consultando a API do Reader Download Center (`rdc.adobe.io`). Nenhuma versão fica fixa no código.
-2. **Período de carência:** quando sai uma versão nova, a máquina tem `$GraceDays` (padrão: 5) para o ARM atualizar sozinho antes de ser considerada não conforme. O estado fica em `HKLM\SOFTWARE\IntuneRemediations\AdobeReaderUpdate`. Isso evita o falso **Recurred**: a remediação dispara o ARM, mas a instalação leva minutos, e a detecção pós-remediação roda logo em seguida.
+2. **Período de carência:** quando sai uma versão nova, a máquina tem `$GraceDays` (padrão: 10) antes de ser considerada não conforme. O valor é alinhado com os anéis do empacotamento (`RingDelayDays` 7 + `DeadlineDays` 2 + 1 dia de folga): antes disso quem atualiza é o ARM e, a partir do dia 7, o pacote Win32. O estado fica em `HKLM\SOFTWARE\IntuneRemediations\AdobeReaderUpdate`. Isso evita o falso **Recurred**: a remediação dispara o ARM, mas a instalação leva minutos, e a detecção pós-remediação roda logo em seguida.
 3. **Fallback offline:** se a API não responder (proxy, bloqueio, mudança no endpoint), a detecção usa a idade do executável (`$MaxAgeDays`, padrão: 45).
 4. **Saúde do mecanismo:** tarefa agendada `Adobe Acrobat Update Task`, serviço `AdobeARMservice` e política `bUpdater`.
 
@@ -36,7 +50,7 @@ Saídas possíveis (coluna *Pre-remediation detection output*):
 | Saída | Significado |
 |---|---|
 | `OK \| Instalado: X \| Ultima: Y` | Em dia |
-| `OK \| ... \| Aguardando ARM (n/5 dias)` | Versão nova disponível; ARM ainda dentro do prazo |
+| `OK \| ... \| Aguardando ARM (n/10 dias)` | Versão nova disponível; ARM/Intune ainda dentro do prazo |
 | `OK \| ... \| API off, binario com n dias` | API indisponível; binário recente |
 | `NAO CONFORME \| ... \| Desatualizado ha n dias` | ARM não atualizou dentro do prazo |
 | `NAO CONFORME \| ... \| Task desativada / Servico ARM parado` | Mecanismo de update quebrado |
@@ -68,8 +82,16 @@ Ela não altera a política `bUpdater`, que é responsabilidade do perfil ADMX.
    - **Instalação:** `msiexec /p <msp> /qn /norestart`
    - **Detecção:** versão do executável maior ou igual à última
    - **Requisito:** Reader já instalado (apenas aplica patch, nunca instala do zero)
+   - **Log do msiexec** em `C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\AdobeReaderMSP_<versão>.log` (sai no *Collect diagnostics*)
 5. Configurar **supersedence** (Update) sobre o pacote anterior, mantendo a cadeia com 2 apps
-6. Opcional: atribuir a um grupo (`-GroupId`) e remover pacotes antigos (`-CleanupOld`)
+6. Com `-PilotGroupId`, implantar em **anéis**:
+   - **Anel 0 – piloto:** Required, disponível na hora
+   - **Anel 1 – All Devices** (piloto excluído): Required, disponível após `-RingDelayDays` (padrão 7) às 08:00 no horário local, prazo `-DeadlineDays` (padrão 2) depois
+   - Remove as atribuições do pacote anterior, para não ficarem dois Required ativos
+   - `-NoAllDevices` atribui só ao piloto
+7. Opcional: remover pacotes antigos (`-CleanupOld`)
+
+Padrões: `-Arch x86 -Language Single` (Reader 32 bits pt-BR). Para Reader 64 bits use `-Arch x64 -Language MUI`.
 
 ### Pré-requisitos
 
@@ -86,19 +108,19 @@ Por padrão o script autentica com o seu usuário (o tenant vem da própria cont
 ### Uso
 
 ```powershell
-# Cria o pacote + supersedence
+# Só cria o pacote + supersedence (sem atribuir)
 .\packaging\New-AdobeReaderIntunePackage.ps1
 
-# Cria e atribui ao grupo das máquinas atrasadas
-.\packaging\New-AdobeReaderIntunePackage.ps1 -GroupId "<group-id>"
+# Cria e implanta em anéis: piloto na hora, parque após 7 dias
+.\packaging\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<group-id>"
 
-# Reader 32 bits instalado a partir de um pacote de idioma unico (ex.: pt-BR)
-.\packaging\New-AdobeReaderIntunePackage.ps1 -Arch x86 -Language Single
+# Prazo diferente para o parque
+.\packaging\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<group-id>" -RingDelayDays 5
 ```
 
 ## Relatório por grupo
 
-`Get-AdobeReaderGroupReport.ps1` mostra, para os dispositivos de um grupo do Entra ID, quais têm o Reader e quais estão desatualizados, e pode colocar os desatualizados num grupo de destino.
+`Get-AdobeReaderGroupReport.ps1` mostra, para os dispositivos de um grupo do Entra ID, quais têm o Reader, quais estão desatualizados e quais são **exceções** (precisam de ação humana). Sempre gera o relatório; opcionalmente alimenta dois grupos.
 
 1. Valida a API da Adobe (`rdc.adobe.io`) e obtém a última versão
 2. Lê os dispositivos do grupo de consulta (inclui grupos aninhados)
@@ -106,34 +128,58 @@ Por padrão o script autentica com o seu usuário (o tenant vem da própria cont
    - `Export` (padrão): relatório `AppInvRawData` do Intune, uma única requisição para o tenant todo. Indicado para volume massivo.
    - `PorDispositivo`: `detectedApps` de cada máquina em lotes de 20 via `$batch`. Usado automaticamente se o export falhar.
 4. Classifica cada máquina: `Atualizado`, `Desatualizado`, `Sem Reader`, `Fora do Intune` ou `Erro na consulta`
-5. Mostra o resumo por status e por versão e exporta um CSV completo na Área de Trabalho
-6. Opcional: adiciona os desatualizados no **grupo de destino** via Graph `$batch` (20 `POST members/$ref` por chamada) e, se ativado, remove do destino quem já atualizou. Cada item tem status próprio: 429 e 5xx voltam para a fila respeitando o `Retry-After`; "já é membro" conta como sucesso. Os erros vão para um `.txt` na Área de Trabalho.
+5. Lê o **status de instalação do pacote Win32** do patch (relatório `getDeviceInstallStatusReport`) e marca como **exceção** a máquina desatualizada em que:
+   - o pacote **falhou** (com o código e o motivo traduzido: 1603, 1642, 1618, 3010, não detectado...), ou
+   - está **sem sync** há mais de `$DiasSemSync` dias (desligada ou fora da rede)
+6. Mostra o resumo por status, por versão e por motivo de exceção, e exporta um CSV completo na Área de Trabalho
+7. Opcional: alimenta via Graph `$batch` (20 operações por chamada):
+   - **`$GrupoDesatualizados`:** todos abaixo da última versão (acompanhamento)
+   - **`$GrupoExcecoes`:** só as exceções (fila de ação)
+
+   Com `$RemoverQuemAtualizou`, tira de cada grupo quem não se encaixa mais. Cada item tem status próprio: 429 e 5xx voltam para a fila respeitando o `Retry-After`; "já é membro" conta como sucesso. Os erros vão para um `.txt` na Área de Trabalho.
 
 ### Configuração
 
 Tudo fica em variáveis no topo do script:
 
 ```powershell
-$GrupoConsulta = "<nome ou ObjectId>"   # grupo analisado
-$GrupoDestino  = ""                     # recebe os desatualizados ("" = não alimenta)
+$GrupoConsulta       = "<nome ou ObjectId>"   # grupo analisado
+$GrupoDesatualizados = ""                     # recebe todos os desatualizados ("" = não alimenta)
+$GrupoExcecoes       = ""                     # recebe só as exceções ("" = não alimenta)
 
-$Simular              = $true    # $true = só mostra o que faria no destino
-$RemoverQuemAtualizou = $false   # $true = tira do destino quem já atualizou
+$Simular              = $true    # $true = só mostra o que faria nos grupos
+$RemoverQuemAtualizou = $false   # $true = tira de cada grupo quem não se encaixa mais
 $SomenteValidarApi    = $false   # $true = só testa a API da Adobe
 $FonteInventario      = "Export" # "Export" ou "PorDispositivo"
+
+$LerStatusPacote      = $true    # lê o status de instalação do pacote Win32 do patch
+$PrefixoPacote        = "Adobe Acrobat Reader Update"
+$DiasSemSync          = 14       # desatualizado e sem sync há mais que isso = exceção
 ```
 
 Abra no PowerShell ISE, ajuste as variáveis e aperte **F5**.
 
-O grupo de destino precisa ser **atribuído** (assigned) e de nuvem. Grupos dinâmicos ou sincronizados do AD são recusados.
-A remoção só considera dispositivos do grupo de consulta classificados como `Atualizado`. Outros membros do destino nunca são removidos.
+Os grupos de destino precisam ser **atribuídos** (assigned), de nuvem e diferentes entre si. Grupos dinâmicos ou sincronizados do AD são recusados.
+A remoção só considera dispositivos do grupo de consulta avaliados nesta execução. Outros membros dos grupos nunca são removidos.
+
+### Tratando as exceções
+
+| Motivo | Ação sugerida |
+|---|---|
+| 1603 – falha MSI | Se repetir: reinstalar o Reader pela imagem base (SCCM) |
+| 1642 – patch incompatível | Máquina fora do padrão (MUI ou 64 bits): padronizar com a imagem pt-BR |
+| 1618 – outra instalação | Nenhuma: o Intune tenta de novo |
+| 3010 – aguardando reinício | Nenhuma: atualiza após reiniciar |
+| Instalou mas não detectou | Conferir a regra de detecção/versão do pacote |
+| Sem sync | Não é problema do Adobe: máquina desligada ou fora da rede |
 
 ### Pré-requisitos
 
 - Módulo `Microsoft.Graph.Authentication`
-- Permissões delegadas: `DeviceManagementManagedDevices.Read.All`, `DeviceManagementApps.Read.All`, `Device.Read.All`, `GroupMember.Read.All`
+- Permissões delegadas: `DeviceManagementManagedDevices.Read.All`, `DeviceManagementApps.Read.All` (também cobre o status do pacote), `Device.Read.All`, `GroupMember.Read.All`
 - O modo `Export` baixa o relatório de um blob do Azure (`*.blob.core.windows.net`). Se o proxy bloquear, o script cai para `PorDispositivo`.
   (`GroupMember.ReadWrite.All` quando `$Simular = $false` e há grupo de destino)
+- Antes de atribuir o anel All Devices, confirme numa estação que o Delivery Optimization está ativo (`Get-DOConfig` → `DownloadMode: Lan`)
 
 ### Observações do relatório
 

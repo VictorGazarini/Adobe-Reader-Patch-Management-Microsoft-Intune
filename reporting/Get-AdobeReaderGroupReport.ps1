@@ -29,28 +29,32 @@
                           Device.Read.All, GroupMember.Read.All
                           (GroupMember.ReadWrite.All quando altera o destino)
 
-  Uso: edite as variáveis abaixo e aperte F5 no ISE.
+  Uso: edite os valores padrão do param() abaixo e aperte F5 no ISE,
+       ou chame pelo menu / com parâmetros.
 #>
 
 # =====================================================================
-#  VARIÁVEIS — edite só aqui
+#  PARÂMETROS — no ISE, edite os valores padrão aqui e aperte F5.
+#  O menu (Start-AdobeReaderMenu.ps1) passa esses mesmos parâmetros.
 # =====================================================================
-$GrupoConsulta        = ""   # nome ou ObjectId do grupo que será analisado
-$GrupoDesatualizados  = ""   # recebe TODOS os desatualizados ("" = não alimenta)
-$GrupoExcecoes        = ""   # recebe só as EXCEÇÕES: pacote falhou ou sem sync ("" = não alimenta)
+param(
+    [string]$GrupoConsulta        = "",   # nome ou ObjectId do grupo que será analisado
+    [string]$GrupoDesatualizados  = "",   # recebe TODOS os desatualizados ("" = não alimenta)
+    [string]$GrupoExcecoes        = "",   # recebe só as EXCEÇÕES: pacote falhou ou sem sync ("" = não alimenta)
 
-$Simular                 = $true    # $true = só mostra o que faria nos grupos | $false = aplica
-$RemoverQuemAtualizou    = $false   # $true = tira de cada grupo quem não se encaixa mais
-$SomenteValidarApi       = $false   # $true = só testa a API da Adobe e para
+    [bool]$Simular                = $true,    # $true = só mostra o que faria nos grupos | $false = aplica
+    [bool]$RemoverQuemAtualizou   = $false,   # $true = tira de cada grupo quem não se encaixa mais
+    [bool]$SomenteValidarApi      = $false,   # $true = só testa a API da Adobe e para
 
-$LerStatusPacote         = $true    # $true = lê o status de instalação do pacote Win32 do patch
-$PrefixoPacote           = "Adobe Acrobat Reader Update"   # início do nome do app criado pelo empacotamento
-$DiasSemSync             = 14       # desatualizado e sem sync há mais que isso = exceção
+    [bool]$LerStatusPacote        = $true,    # $true = lê o status de instalação do pacote Win32 do patch
+    [string]$PrefixoPacote        = "Adobe Acrobat Reader Update",   # início do nome do app criado pelo empacotamento
+    [int]$DiasSemSync             = 14,       # desatualizado e sem sync há mais que isso = exceção
 
-$FonteInventario         = "Export" # "Export" = relatório AppInvRawData do Intune (rápido p/ volume massivo)
-                                    # "PorDispositivo" = detectedApps de cada máquina via $batch
-
-# =====================================================================
+    [ValidateSet("Export", "PorDispositivo")]
+    [string]$FonteInventario      = "Export", # "Export" = relatório AppInvRawData (rápido p/ volume massivo)
+                                              # "PorDispositivo" = detectedApps de cada máquina via $batch
+    [string]$PastaSaida           = ""        # "" = Área de Trabalho
+)
 
 $ErrorActionPreference = "Stop"
 
@@ -62,7 +66,7 @@ function Get-ScriptConfig {
         FiltroApp  = '^Adobe Acrobat( Reader)?( DC)?( \(64-bit\))?( - .+)?$|^Adobe Acrobat Reader'
         # Regex do que NÃO é Reader (evita contar o Pro/Standard antigo)
         ExcluirApp = '\bPro\b|Standard|Customization|Language Pack|Update'
-        PastaSaida = Join-Path $env:USERPROFILE "Desktop"
+        PastaSaida = if ($PastaSaida) { $PastaSaida } else { Join-Path $env:USERPROFILE "Desktop" }
         Scopes     = @("DeviceManagementManagedDevices.Read.All", "DeviceManagementApps.Read.All", "Device.Read.All",
                        $(if ($escrita) { "GroupMember.ReadWrite.All" } else { "GroupMember.Read.All" }))
     }

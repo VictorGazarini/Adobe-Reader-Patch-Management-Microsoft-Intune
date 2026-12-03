@@ -1,36 +1,40 @@
 # Remediation
 
-## Detecção
+An Intune Remediation (detection + remediation script pair) runs daily on every device. It audits the installed Reader version and the health of Adobe's update mechanism, repairs the mechanism when possible and reports the result for each device.
 
-1. **Versão:** compara a versão instalada com a última publicada pela Adobe, consultando a API do Reader Download Center (`rdc.adobe.io`). Nenhuma versão fica fixa no código.
-2. **Período de carência:** quando sai uma versão nova, a máquina tem `$GraceDays` (padrão: 10) antes de ser considerada não conforme. O valor é alinhado com os anéis do empacotamento (`RingDelayDays` 7 + `DeadlineDays` 2 + 1 dia de folga): antes disso quem atualiza é o ARM e, a partir do dia 7, o pacote Win32. O estado fica em `HKLM\SOFTWARE\IntuneRemediations\AdobeReaderUpdate`. Isso evita o falso **Recurred**: a remediação dispara o ARM, mas a instalação leva minutos, e a detecção pós-remediação roda logo em seguida.
-3. **Fallback offline:** se a API não responder (proxy, bloqueio, mudança no endpoint), a detecção usa a idade do executável (`$MaxAgeDays`, padrão: 45).
-4. **Saúde do mecanismo:** tarefa agendada `Adobe Acrobat Update Task`, serviço `AdobeARMservice` e política `bUpdater`.
+Scripts: [`remediation/Detect-AdobeReaderUpdate.ps1`](../remediation/Detect-AdobeReaderUpdate.ps1) and [`remediation/Remediate-AdobeReaderUpdate.ps1`](../remediation/Remediate-AdobeReaderUpdate.ps1).
 
-Saídas possíveis (coluna *Pre-remediation detection output*):
+## Detection
 
-| Saída | Significado |
+1. **Version:** compares the installed version with the latest version published by Adobe, queried from the Reader Download Center API (`rdc.adobe.io`). No version is hardcoded.
+2. **Grace period:** when a new version is released, the device has `$GraceDays` (default: 10) before it is considered non-compliant. The value is aligned with the packaging rings (`RingDelayDays` 7 + `DeadlineDays` 2 + 1 day of margin): until then, ARM updates the device and, from day 7 on, the Win32 patch package does. The state is stored in `HKLM\SOFTWARE\IntuneRemediations\AdobeReaderUpdate`. This prevents false **Recurred** results: the remediation triggers the updater, but installation takes minutes and the post-remediation detection runs right after.
+3. **Offline fallback:** if the API is unreachable (proxy, firewall, endpoint change), detection falls back to the age of the executable (`$MaxAgeDays`, default: 45).
+4. **Update mechanism health:** the `Adobe Acrobat Update Task` scheduled task, the `AdobeARMservice` service and the `bUpdater` policy.
+
+Possible outputs (*Pre-remediation detection output* column):
+
+| Output | Meaning |
 |---|---|
-| `OK \| Instalado: X \| Ultima: Y` | Em dia |
-| `OK \| ... \| Aguardando ARM (n/10 dias)` | Versão nova disponível; ARM/Intune ainda dentro do prazo |
-| `OK \| ... \| API off, binario com n dias` | API indisponível; binário recente |
-| `NAO CONFORME \| ... \| Desatualizado ha n dias` | ARM não atualizou dentro do prazo |
-| `NAO CONFORME \| ... \| Task desativada / Servico ARM parado` | Mecanismo de update quebrado |
-| `... \| Politica bUpdater ausente` | Perfil ADMX não chegou na máquina (informativo) |
+| `OK \| Installed: X \| Latest: Y` | Up to date |
+| `OK \| ... \| Waiting for update (n/10 days)` | New version available; ARM / Intune still within the window |
+| `OK \| ... \| API unavailable, binary is n days old` | API unreachable; recent binary |
+| `NON-COMPLIANT \| ... \| Outdated for n days` | Not updated within the window |
+| `NON-COMPLIANT \| ... \| Update task disabled / ARM service stopped` | Update mechanism broken |
+| `... \| bUpdater policy missing` | ADMX profile not applied to the device (informational) |
 
-## Remediação
+## Remediation
 
-- Reativa a tarefa agendada do ARM
-- Coloca o serviço `AdobeARMservice` em Automático e inicia
-- Executa o `AdobeARM.exe` para forçar a checagem imediata
+- Re-enables the ARM scheduled task
+- Sets the `AdobeARMservice` service to Automatic and starts it
+- Runs `AdobeARM.exe` to force an immediate check
 
-Ela não altera a política `bUpdater`, que é responsabilidade do perfil ADMX.
+It does not change the `bUpdater` policy, which is owned by the ADMX profile.
 
-## Configuração no Intune
+## Intune settings
 
 - Run this script using the logged-on credentials: **No** (SYSTEM)
 - Run script in 64-bit PowerShell: **Yes**
-- Enforce script signature check: **No** (ou **Yes**, se os scripts forem assinados)
+- Enforce script signature check: **No** (or **Yes**, when the scripts are signed)
 - Schedule: **Daily**
 
-[← Voltar ao README](../README.md)
+[← Back to README](../README.md)

@@ -1,42 +1,42 @@
 ﻿<#
 .SYNOPSIS
-  Menu interativo da gestão de atualização do Adobe Acrobat Reader.
+  Interactive menu for the Adobe Acrobat Reader update lifecycle.
 
 .DESCRIPTION
-  Porta de entrada única da solução. Mostra um painel de situação e chama
-  os scripts do repositório com os parâmetros da configuração:
+  Single entry point of the solution. Shows a status dashboard and calls the
+  repository scripts with the parameters from the configuration file:
 
-    packaging\New-AdobeReaderIntunePackage.ps1   (cria o pacote de patch e os anéis)
-    packaging\New-AdobeReaderFullPackage.ps1     (cria o pacote completo: exceções e máquinas novas)
-    reporting\Get-AdobeReaderGroupReport.ps1     (relatório e grupos)
+    packaging\New-AdobeReaderIntunePackage.ps1   (creates the patch package and the rings)
+    packaging\New-AdobeReaderFullPackage.ps1     (creates the full package: exceptions and new devices)
+    reporting\Get-AdobeReaderGroupReport.ps1     (report and target groups)
 
-  O menu só ORQUESTRA: toda a lógica fica nos scripts, que continuam
-  podendo ser executados sozinhos (e agendados no futuro).
+  The menu only ORCHESTRATES: all logic lives in the scripts, which can still
+  run on their own (and be scheduled later).
 
-  Configuração: config\settings.local.psd1 (se existir) ou config\settings.psd1.
+  Configuration: config\settings.local.psd1 (if present) or config\settings.psd1.
 
-  Painel (somente leitura, via Microsoft Graph):
-    - última versão publicada pela Adobe
-    - pacote da versão no Intune e seus anéis (datas de disponibilidade/prazo)
-    - resumo da Remediation (se o nome estiver na configuração)
+  Dashboard (read-only, through Microsoft Graph):
+    - latest version published by Adobe
+    - package for that version in Intune and its rings (availability / deadline)
+    - Remediation summary (when its name is set in the configuration)
 
-  Requer o módulo Microsoft.Graph.Authentication. O empacotamento usa
-  também o módulo IntuneWin32App, que tem login próprio.
+  Requires the Microsoft.Graph.Authentication module. Packaging also uses the
+  IntuneWin32App module, which has its own sign-in.
 #>
 
 $ErrorActionPreference = "Stop"
-$Raiz = $PSScriptRoot
+$Root = $PSScriptRoot
 
 $Scripts = @{
-    Pacote    = Join-Path $Raiz "packaging\New-AdobeReaderIntunePackage.ps1"
-    Completo  = Join-Path $Raiz "packaging\New-AdobeReaderFullPackage.ps1"
-    Relatorio = Join-Path $Raiz "reporting\Get-AdobeReaderGroupReport.ps1"
+    Patch  = Join-Path $Root "packaging\New-AdobeReaderIntunePackage.ps1"
+    Full   = Join-Path $Root "packaging\New-AdobeReaderFullPackage.ps1"
+    Report = Join-Path $Root "reporting\Get-AdobeReaderGroupReport.ps1"
 }
 
 $AdobeApi = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
 
-# escopos de LEITURA usados pelo painel e pelo relatório em simulação
-$EscoposLeitura = @(
+# READ scopes used by the dashboard and by the report in simulation mode
+$ReadScopes = @(
     "DeviceManagementApps.Read.All",
     "DeviceManagementConfiguration.Read.All",
     "DeviceManagementManagedDevices.Read.All",
@@ -45,354 +45,354 @@ $EscoposLeitura = @(
 )
 
 # =====================================================================
-#  CONFIGURAÇÃO
+#  CONFIGURATION
 # =====================================================================
 function Get-MenuConfig {
-    $local  = Join-Path $Raiz "config\settings.local.psd1"
-    $modelo = Join-Path $Raiz "config\settings.psd1"
-    $arq = if (Test-Path $local) { $local } else { $modelo }
-    $cfg = Import-PowerShellDataFile -Path $arq
-    $cfg.Arquivo = $arq
+    $local    = Join-Path $Root "config\settings.local.psd1"
+    $template = Join-Path $Root "config\settings.psd1"
+    $file = if (Test-Path $local) { $local } else { $template }
+    $cfg = Import-PowerShellDataFile -Path $file
+    $cfg.File = $file
     $cfg
 }
 
 # =====================================================================
-#  GRAPH (somente leitura)
+#  GRAPH (read-only)
 # =====================================================================
-function Connect-GraphLeitura {
+function Connect-GraphRead {
     if (-not (Get-Module -ListAvailable Microsoft.Graph.Authentication)) {
-        throw "Módulo Microsoft.Graph.Authentication não encontrado. Instale com: Install-Module Microsoft.Graph.Authentication -Scope CurrentUser"
+        throw "Microsoft.Graph.Authentication module not found. Install it with: Install-Module Microsoft.Graph.Authentication -Scope CurrentUser"
     }
     $ctx = Get-MgContext
-    $faltando = $EscoposLeitura
-    if ($ctx) { $faltando = @($EscoposLeitura | Where-Object { $ctx.Scopes -notcontains $_ }) }
-    if ($faltando) { Connect-MgGraph -Scopes $EscoposLeitura -NoWelcome }
+    $missing = $ReadScopes
+    if ($ctx) { $missing = @($ReadScopes | Where-Object { $ctx.Scopes -notcontains $_ }) }
+    if ($missing) { Connect-MgGraph -Scopes $ReadScopes -NoWelcome }
 }
 
 function Invoke-GraphGet {
     param([Parameter(Mandatory)] [string]$Uri)
-    $itens = [System.Collections.Generic.List[object]]::new()
+    $items = [System.Collections.Generic.List[object]]::new()
     while ($Uri) {
         $r = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject
-        if ($null -ne $r.value) { if ($r.value) { $itens.AddRange([object[]]$r.value) } }
-        else { return $r }   # objeto único
+        if ($null -ne $r.value) { if ($r.value) { $items.AddRange([object[]]$r.value) } }
+        else { return $r }   # single object
         $Uri = $r.'@odata.nextLink'
     }
-    $itens
+    $items
 }
 
-$CacheGrupos = @{}
-function Get-NomeGrupo {
+$GroupNameCache = @{}
+function Get-GroupName {
     param([string]$Id)
     if (-not $Id) { return "" }
-    if (-not $CacheGrupos.ContainsKey($Id)) {
+    if (-not $GroupNameCache.ContainsKey($Id)) {
         try {
             $g = Invoke-GraphGet -Uri "https://graph.microsoft.com/v1.0/groups/$Id`?`$select=displayName"
-            $CacheGrupos[$Id] = $g.displayName
-        } catch { $CacheGrupos[$Id] = $Id }
+            $GroupNameCache[$Id] = $g.displayName
+        } catch { $GroupNameCache[$Id] = $Id }
     }
-    $CacheGrupos[$Id]
+    $GroupNameCache[$Id]
 }
 
-function Resolve-GrupoId {
-    # aceita nome ou ObjectId; devolve o ObjectId
-    param([Parameter(Mandatory)] [string]$Grupo)
-    if ($Grupo -match '^[0-9a-fA-F-]{36}$') { return $Grupo }
-    $nome = $Grupo -replace "'", "''"
-    $g = @(Invoke-GraphGet -Uri "https://graph.microsoft.com/v1.0/groups?`$filter=displayName eq '$nome'&`$select=id,displayName")
-    if ($g.Count -eq 0) { throw "Grupo '$Grupo' não encontrado." }
-    if ($g.Count -gt 1) { throw "Mais de um grupo com o nome '$Grupo'. Use o ObjectId na configuração." }
+function Resolve-GroupId {
+    # accepts a name or an ObjectId; returns the ObjectId
+    param([Parameter(Mandatory)] [string]$Group)
+    if ($Group -match '^[0-9a-fA-F-]{36}$') { return $Group }
+    $name = $Group -replace "'", "''"
+    $g = @(Invoke-GraphGet -Uri "https://graph.microsoft.com/v1.0/groups?`$filter=displayName eq '$name'&`$select=id,displayName")
+    if ($g.Count -eq 0) { throw "Group '$Group' not found." }
+    if ($g.Count -gt 1) { throw "More than one group named '$Group'. Use the ObjectId in the configuration." }
     $g[0].id
 }
 
 # =====================================================================
-#  COLETA DO PAINEL
+#  DASHBOARD DATA
 # =====================================================================
 function Get-AdobeLatest {
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $r = Invoke-RestMethod -Uri $AdobeApi -TimeoutSec 15 -UseBasicParsing
         $v = $r.products.reader[0].version
-        if ($v) { return [pscustomobject]@{ Ok = $true; Versao = $v; Erro = $null } }
-        [pscustomobject]@{ Ok = $false; Versao = $null; Erro = "resposta sem versão (formato mudou?)" }
+        if ($v) { return [pscustomobject]@{ Ok = $true; Version = $v; Error = $null } }
+        [pscustomobject]@{ Ok = $false; Version = $null; Error = "response without a version (format changed?)" }
     } catch {
-        [pscustomobject]@{ Ok = $false; Versao = $null; Erro = $_.Exception.Message }
+        [pscustomobject]@{ Ok = $false; Version = $null; Error = $_.Exception.Message }
     }
 }
 
-function Get-PacoteInfo {
+function Get-PackageInfo {
     param($Cfg, [string]$Latest)
 
-    $sufixo = "($($Cfg.Adobe.Arch) $($Cfg.Adobe.Language))"
-    $p = $Cfg.Pacote.Prefixo -replace "'", "''"
+    $suffix = "($($Cfg.Adobe.Arch) $($Cfg.Adobe.Language))"
+    $p = $Cfg.Package.Prefix -replace "'", "''"
     $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=startswith(displayName,'$p')&`$select=id,displayName,displayVersion,createdDateTime"
-    $apps = @(Invoke-GraphGet -Uri $uri | Where-Object { $_.displayName -like "* $sufixo" })
+    $apps = @(Invoke-GraphGet -Uri $uri | Where-Object { $_.displayName -like "* $suffix" })
     if (-not $apps) { return $null }
 
     $app = $apps | Sort-Object { try { [version]$_.displayVersion } catch { [version]'0.0' } } -Descending | Select-Object -First 1
-    $atribs = @(Invoke-GraphGet -Uri "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/$($app.id)/assignments")
+    $assignments = @(Invoke-GraphGet -Uri "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/$($app.id)/assignments")
 
-    $aneis = foreach ($a in $atribs) {
-        $tipo = $a.target.'@odata.type'
-        $alvo = switch ($tipo) {
+    $rings = foreach ($a in $assignments) {
+        $type = $a.target.'@odata.type'
+        $target = switch ($type) {
             '#microsoft.graph.allDevicesAssignmentTarget'       { "All Devices" }
             '#microsoft.graph.allLicensedUsersAssignmentTarget' { "All Users" }
-            '#microsoft.graph.exclusionGroupAssignmentTarget'   { "Exclui: " + (Get-NomeGrupo $a.target.groupId) }
-            '#microsoft.graph.groupAssignmentTarget'            { Get-NomeGrupo $a.target.groupId }
-            default                                             { $tipo }
+            '#microsoft.graph.exclusionGroupAssignmentTarget'   { "Excluded: " + (Get-GroupName $a.target.groupId) }
+            '#microsoft.graph.groupAssignmentTarget'            { Get-GroupName $a.target.groupId }
+            default                                             { $type }
         }
         $t = $a.settings.installTimeSettings
         [pscustomobject]@{
-            Alvo       = $alvo
-            Intencao   = $a.intent
-            Disponivel = if ($t.startDateTime)    { ([datetime]$t.startDateTime).ToString("dd/MM/yyyy HH:mm") }    else { "imediato" }
-            Prazo      = if ($t.deadlineDateTime) { ([datetime]$t.deadlineDateTime).ToString("dd/MM/yyyy HH:mm") } else { "imediato" }
+            Target    = $target
+            Intent    = $a.intent
+            Available = if ($t.startDateTime)    { ([datetime]$t.startDateTime).ToString("yyyy-MM-dd HH:mm") }    else { "immediately" }
+            Deadline  = if ($t.deadlineDateTime) { ([datetime]$t.deadlineDateTime).ToString("yyyy-MM-dd HH:mm") } else { "immediately" }
         }
     }
 
     [pscustomobject]@{
-        Nome       = $app.displayName
-        Versao     = $app.displayVersion
-        Criado     = if ($app.createdDateTime) { ([datetime]$app.createdDateTime).ToString("dd/MM/yyyy") } else { "" }
-        EmDia      = ($Latest -and $app.displayVersion -eq $Latest)
-        Aneis      = @($aneis)
+        Name     = $app.displayName
+        Version  = $app.displayVersion
+        Created  = if ($app.createdDateTime) { ([datetime]$app.createdDateTime).ToString("yyyy-MM-dd") } else { "" }
+        Current  = ($Latest -and $app.displayVersion -eq $Latest)
+        Rings    = @($rings)
     }
 }
 
 function Get-RemediationInfo {
-    param([string]$Nome)
-    if (-not $Nome) { return $null }
+    param([string]$Name)
+    if (-not $Name) { return $null }
 
     $scripts = @(Invoke-GraphGet -Uri "https://graph.microsoft.com/beta/deviceManagement/deviceHealthScripts?`$select=id,displayName")
-    $s = $scripts | Where-Object { $_.displayName -eq $Nome } | Select-Object -First 1
-    if (-not $s) { return [pscustomobject]@{ Encontrada = $false } }
+    $s = $scripts | Where-Object { $_.displayName -eq $Name } | Select-Object -First 1
+    if (-not $s) { return [pscustomobject]@{ Found = $false } }
 
     $r = Invoke-GraphGet -Uri "https://graph.microsoft.com/beta/deviceManagement/deviceHealthScripts/$($s.id)/runSummary"
     [pscustomobject]@{
-        Encontrada = $true
-        SemProblema = $r.noIssueDetectedDeviceCount
-        ComProblema = $r.issueDetectedDeviceCount
-        Corrigidos  = $r.issueRemediatedDeviceCount
-        Recorrentes = $r.issueReoccurredDeviceCount
-        Falhas      = [int]$r.detectionScriptErrorDeviceCount + [int]$r.remediationScriptErrorDeviceCount
-        Pendentes   = $r.detectionScriptPendingDeviceCount
+        Found      = $true
+        NoIssues   = $r.noIssueDetectedDeviceCount
+        WithIssues = $r.issueDetectedDeviceCount
+        Fixed      = $r.issueRemediatedDeviceCount
+        Recurred   = $r.issueReoccurredDeviceCount
+        Failed     = [int]$r.detectionScriptErrorDeviceCount + [int]$r.remediationScriptErrorDeviceCount
+        Pending    = $r.detectionScriptPendingDeviceCount
     }
 }
 
 # =====================================================================
-#  PAINEL
+#  DASHBOARD
 # =====================================================================
-function Show-Painel {
+function Show-Dashboard {
     param($Cfg)
 
     Clear-Host
     Write-Host "==========================================================" -ForegroundColor Cyan
-    Write-Host "   Adobe Reader - Gestão de atualização" -ForegroundColor Cyan
+    Write-Host "   Adobe Reader - Update lifecycle" -ForegroundColor Cyan
     Write-Host "==========================================================" -ForegroundColor Cyan
-    Write-Host ("Configuração : {0}" -f $Cfg.Arquivo) -ForegroundColor DarkGray
-    Write-Host ("Instalação   : {0} {1}" -f $Cfg.Adobe.Arch, $Cfg.Adobe.Language) -ForegroundColor DarkGray
+    Write-Host ("Configuration : {0}" -f $Cfg.File) -ForegroundColor DarkGray
+    Write-Host ("Installation  : {0} {1}" -f $Cfg.Adobe.Arch, $Cfg.Adobe.Language) -ForegroundColor DarkGray
     Write-Host ""
 
     $adobe = Get-AdobeLatest
-    if ($adobe.Ok) { Write-Host ("Última versão Adobe : {0} (API OK)" -f $adobe.Versao) -ForegroundColor Green }
-    else           { Write-Host ("Última versão Adobe : API INDISPONÍVEL - {0}" -f $adobe.Erro) -ForegroundColor Red }
+    if ($adobe.Ok) { Write-Host ("Latest Adobe version : {0} (API OK)" -f $adobe.Version) -ForegroundColor Green }
+    else           { Write-Host ("Latest Adobe version : API UNAVAILABLE - {0}" -f $adobe.Error) -ForegroundColor Red }
 
     try {
-        Connect-GraphLeitura
+        Connect-GraphRead
 
-        $pac = Get-PacoteInfo -Cfg $Cfg -Latest $adobe.Versao
-        if (-not $pac) {
-            Write-Host "Pacote no Intune    : nenhum encontrado" -ForegroundColor Yellow
+        $pkg = Get-PackageInfo -Cfg $Cfg -Latest $adobe.Version
+        if (-not $pkg) {
+            Write-Host "Intune package       : none found" -ForegroundColor Yellow
         } else {
-            $cor = if ($pac.EmDia) { "Green" } else { "Yellow" }
-            $obs = if ($pac.EmDia) { "" } elseif ($adobe.Ok) { "  <- ainda não existe pacote da versão $($adobe.Versao)" } else { "" }
-            Write-Host ("Pacote no Intune    : {0} - criado em {1}{2}" -f $pac.Versao, $pac.Criado, $obs) -ForegroundColor $cor
-            if ($pac.Aneis) {
-                foreach ($a in $pac.Aneis) {
-                    Write-Host ("   {0,-35} {1,-9} disponível: {2,-16} prazo: {3}" -f $a.Alvo, $a.Intencao, $a.Disponivel, $a.Prazo)
+            $color = if ($pkg.Current) { "Green" } else { "Yellow" }
+            $note  = if ($pkg.Current) { "" } elseif ($adobe.Ok) { "  <- no package for version $($adobe.Version) yet" } else { "" }
+            Write-Host ("Intune package       : {0} - created {1}{2}" -f $pkg.Version, $pkg.Created, $note) -ForegroundColor $color
+            if ($pkg.Rings) {
+                foreach ($a in $pkg.Rings) {
+                    Write-Host ("   {0,-35} {1,-9} available: {2,-16} deadline: {3}" -f $a.Target, $a.Intent, $a.Available, $a.Deadline)
                 }
             } else {
-                Write-Host "   (sem atribuições)" -ForegroundColor Yellow
+                Write-Host "   (no assignments)" -ForegroundColor Yellow
             }
         }
 
-        $rem = Get-RemediationInfo -Nome $Cfg.Remediation.Nome
+        $rem = Get-RemediationInfo -Name $Cfg.Remediation.Name
         if (-not $rem) {
-            Write-Host "Remediation         : (defina Remediation.Nome na configuração)" -ForegroundColor DarkGray
-        } elseif (-not $rem.Encontrada) {
-            Write-Host ("Remediation         : '{0}' não encontrada" -f $Cfg.Remediation.Nome) -ForegroundColor Yellow
+            Write-Host "Remediation          : (set Remediation.Name in the configuration)" -ForegroundColor DarkGray
+        } elseif (-not $rem.Found) {
+            Write-Host ("Remediation          : '{0}' not found" -f $Cfg.Remediation.Name) -ForegroundColor Yellow
         } else {
-            Write-Host ("Remediation         : {0} OK | {1} com problema | {2} corrigidos | {3} Recurred | {4} falhas | {5} pendentes" -f `
-                $rem.SemProblema, $rem.ComProblema, $rem.Corrigidos, $rem.Recorrentes, $rem.Falhas, $rem.Pendentes)
+            Write-Host ("Remediation          : {0} OK | {1} with issues | {2} fixed | {3} recurred | {4} failed | {5} pending" -f `
+                $rem.NoIssues, $rem.WithIssues, $rem.Fixed, $rem.Recurred, $rem.Failed, $rem.Pending)
         }
     } catch {
-        Write-Host ("Painel do Intune indisponível: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        Write-Host ("Intune dashboard unavailable: {0}" -f $_.Exception.Message) -ForegroundColor Red
     }
 }
 
 # =====================================================================
-#  AÇÕES
+#  ACTIONS
 # =====================================================================
-function Confirm-Acao {
-    param([string]$Mensagem)
+function Confirm-Action {
+    param([string]$Message)
     Write-Host ""
-    Write-Host $Mensagem -ForegroundColor Yellow
-    (Read-Host "Digite SIM para continuar") -eq "SIM"
+    Write-Host $Message -ForegroundColor Yellow
+    (Read-Host "Type YES to continue") -eq "YES"
 }
 
-function Invoke-CriarPacote {
+function Invoke-CreatePatchPackage {
     param($Cfg)
 
-    $piloto = $Cfg.Aneis.GrupoPiloto
-    if (-not $piloto) {
-        Write-Host "Defina Aneis.GrupoPiloto na configuração antes de criar o pacote." -ForegroundColor Red
+    $pilot = $Cfg.Rings.PilotGroup
+    if (-not $pilot) {
+        Write-Host "Set Rings.PilotGroup in the configuration before creating the package." -ForegroundColor Red
         return
     }
 
     Write-Host ""
-    Write-Host "[1] Só piloto (anel 0) - recomendado no primeiro uso"
-    Write-Host ("[2] Piloto + parque (All Devices após {0} dias, prazo +{1})" -f $Cfg.Aneis.RingDelayDays, $Cfg.Aneis.DeadlineDays)
-    Write-Host "[3] Só criar o pacote, sem atribuir"
-    Write-Host "[0] Voltar"
-    $op = Read-Host "Opção"
+    Write-Host "[1] Pilot only (ring 0) - recommended for the first run"
+    Write-Host ("[2] Pilot + fleet (All Devices after {0} days, deadline +{1})" -f $Cfg.Rings.RingDelayDays, $Cfg.Rings.DeadlineDays)
+    Write-Host "[3] Create the package only, without assignments"
+    Write-Host "[0] Back"
+    $op = Read-Host "Option"
     if ($op -notin '1', '2', '3') { return }
 
     $params = @{
         Arch     = $Cfg.Adobe.Arch
         Language = $Cfg.Adobe.Language
-        WorkDir  = $Cfg.Pacote.WorkDir
+        WorkDir  = $Cfg.Package.WorkDir
     }
     if ($op -in '1', '2') {
-        Connect-GraphLeitura
-        $params.PilotGroupId  = Resolve-GrupoId -Grupo $piloto
-        $params.RingDelayDays = $Cfg.Aneis.RingDelayDays
-        $params.DeadlineDays  = $Cfg.Aneis.DeadlineDays
+        Connect-GraphRead
+        $params.PilotGroupId  = Resolve-GroupId -Group $pilot
+        $params.RingDelayDays = $Cfg.Rings.RingDelayDays
+        $params.DeadlineDays  = $Cfg.Rings.DeadlineDays
         if ($op -eq '1') { $params.NoAllDevices = $true }
     }
 
-    $resumo = switch ($op) {
-        '1' { "Criar o pacote e atribuir SÓ ao piloto '$piloto'." }
-        '2' { "Criar o pacote, atribuir ao piloto '$piloto' e ao PARQUE INTEIRO (All Devices) com início em $($Cfg.Aneis.RingDelayDays) dias." }
-        '3' { "Criar o pacote SEM atribuições." }
+    $summary = switch ($op) {
+        '1' { "Create the package and assign it ONLY to the pilot group '$pilot'." }
+        '2' { "Create the package and assign it to the pilot '$pilot' and to the WHOLE FLEET (All Devices) starting in $($Cfg.Rings.RingDelayDays) days." }
+        '3' { "Create the package WITHOUT assignments." }
     }
-    if (-not (Confirm-Acao $resumo)) { Write-Host "Cancelado." ; return }
+    if (-not (Confirm-Action $summary)) { Write-Host "Cancelled."; return }
 
-    & $Scripts.Pacote @params
+    & $Scripts.Patch @params
 }
 
-function Invoke-CriarCompleto {
+function Invoke-CreateFullPackage {
     param($Cfg)
 
-    $c = $Cfg.Completo
-    if (-not $c.Origem) {
-        Write-Host "Defina Completo.Origem (pasta com AcroRead.msi e AcroRead.mst) na configuração." -ForegroundColor Red
+    $c = $Cfg.FullPackage
+    if (-not $c.SourceDir) {
+        Write-Host "Set FullPackage.SourceDir (folder with AcroRead.msi and AcroRead.mst) in the configuration." -ForegroundColor Red
         return
     }
 
     $params = @{
-        SourceDir   = $c.Origem
+        SourceDir   = $c.SourceDir
         Language    = $Cfg.Adobe.Language
         ProductCode = $c.ProductCode
-        WorkDir     = $Cfg.Pacote.WorkDir
+        WorkDir     = $Cfg.Package.WorkDir
     }
     if ($c.LogDir)    { $params.LogDir    = $c.LogDir }
     if ($c.MarkerKey) { $params.MarkerKey = $c.MarkerKey }
 
-    $grupos = @($c.GruposAlvo | Where-Object { $_ })
-    if ($grupos) {
-        Connect-GraphLeitura
-        $params.TargetGroupIds = @($grupos | ForEach-Object { Resolve-GrupoId -Grupo $_ })
-        $msg = "Criar o pacote COMPLETO (base + MSP mais recente) e atribuir como Required a: $($grupos -join ', ')."
+    $groups = @($c.TargetGroups | Where-Object { $_ })
+    if ($groups) {
+        Connect-GraphRead
+        $params.TargetGroupIds = @($groups | ForEach-Object { Resolve-GroupId -Group $_ })
+        $msg = "Create the FULL package (baseline + latest MSP) and assign it as Required to: $($groups -join ', ')."
     } else {
-        $msg = "Criar o pacote COMPLETO (base + MSP mais recente) SEM atribuições."
+        $msg = "Create the FULL package (baseline + latest MSP) WITHOUT assignments."
     }
-    if (-not (Confirm-Acao $msg)) { Write-Host "Cancelado."; return }
+    if (-not (Confirm-Action $msg)) { Write-Host "Cancelled."; return }
 
-    & $Scripts.Completo @params
+    & $Scripts.Full @params
 }
 
-function Invoke-Relatorio {
-    param($Cfg, [bool]$Aplicar)
+function Invoke-Report {
+    param($Cfg, [bool]$Apply)
 
-    $r = $Cfg.Relatorio
-    $grupo = $r.GrupoConsulta
-    $digitado = Read-Host ("Grupo a analisar [{0}]" -f $(if ($grupo) { $grupo } else { "obrigatório" }))
-    if ($digitado) { $grupo = $digitado }
-    if (-not $grupo) { Write-Host "Nenhum grupo informado." -ForegroundColor Red; return }
+    $r = $Cfg.Report
+    $group = $r.QueryGroup
+    $typed = Read-Host ("Group to analyze [{0}]" -f $(if ($group) { $group } else { "required" }))
+    if ($typed) { $group = $typed }
+    if (-not $group) { Write-Host "No group provided." -ForegroundColor Red; return }
 
     $params = @{
-        GrupoConsulta        = $grupo
-        GrupoDesatualizados  = $r.GrupoDesatualizados
-        GrupoExcecoes        = $r.GrupoExcecoes
-        Simular              = (-not $Aplicar)
-        RemoverQuemAtualizou = [bool]$r.RemoverQuemAtualizou
-        PrefixoPacote        = $Cfg.Pacote.Prefixo
-        DiasSemSync          = [int]$r.DiasSemSync
-        FonteInventario      = $r.FonteInventario
-        PastaSaida           = $r.PastaSaida
+        QueryGroup      = $group
+        OutdatedGroup   = $r.OutdatedGroup
+        ExceptionsGroup = $r.ExceptionsGroup
+        Simulate        = (-not $Apply)
+        RemoveCompliant = [bool]$r.RemoveCompliant
+        PackagePrefix   = $Cfg.Package.Prefix
+        StaleSyncDays   = [int]$r.StaleSyncDays
+        InventorySource = $r.InventorySource
+        OutputFolder    = $r.OutputFolder
     }
 
-    if ($Aplicar) {
-        if (-not $r.GrupoDesatualizados -and -not $r.GrupoExcecoes) {
-            Write-Host "Nenhum grupo de destino na configuração: não há o que aplicar. Rode a simulação." -ForegroundColor Yellow
+    if ($Apply) {
+        if (-not $r.OutdatedGroup -and -not $r.ExceptionsGroup) {
+            Write-Host "No target group in the configuration: nothing to apply. Run the simulation instead." -ForegroundColor Yellow
             return
         }
-        $alvos = @($r.GrupoDesatualizados, $r.GrupoExcecoes | Where-Object { $_ }) -join " e "
-        if (-not (Confirm-Acao "Gerar o relatório de '$grupo' e ALTERAR os grupos: $alvos.")) { Write-Host "Cancelado."; return }
+        $targets = @($r.OutdatedGroup, $r.ExceptionsGroup | Where-Object { $_ }) -join " and "
+        if (-not (Confirm-Action "Generate the report for '$group' and CHANGE the groups: $targets.")) { Write-Host "Cancelled."; return }
     }
 
-    & $Scripts.Relatorio @params
+    & $Scripts.Report @params
 }
 
 function Show-Config {
     param($Cfg)
     Write-Host ""
-    Write-Host "Arquivo: $($Cfg.Arquivo)" -ForegroundColor Cyan
-    Get-Content -Path $Cfg.Arquivo | Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() } | Out-Host
-    if ($Cfg.Arquivo -notlike "*settings.local.psd1") {
+    Write-Host "File: $($Cfg.File)" -ForegroundColor Cyan
+    Get-Content -Path $Cfg.File | Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() } | Out-Host
+    if ($Cfg.File -notlike "*settings.local.psd1") {
         Write-Host ""
-        Write-Host "Dica: copie para config\settings.local.psd1 e preencha os grupos lá (fica fora do Git)." -ForegroundColor Yellow
+        Write-Host "Tip: copy it to config\settings.local.psd1 and fill in the groups there (excluded from Git)." -ForegroundColor Yellow
     }
-    $op = Read-Host "Abrir no Bloco de Notas? (s/N)"
-    if ($op -eq 's') { notepad.exe $Cfg.Arquivo }
+    $op = Read-Host "Open in Notepad? (y/N)"
+    if ($op -eq 'y') { notepad.exe $Cfg.File }
 }
 
 # =====================================================================
-#  LOOP DO MENU
+#  MENU LOOP
 # =====================================================================
 $cfg = Get-MenuConfig
-Show-Painel -Cfg $cfg
+Show-Dashboard -Cfg $cfg
 
 while ($true) {
     Write-Host ""
     Write-Host "----------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "[1] Atualizar painel"
-    Write-Host "[2] Criar pacote de patch da versão nova (anéis)"
-    Write-Host "[7] Criar pacote completo (exceções / máquinas novas)"
-    Write-Host "[3] Relatório de um grupo (simulação)"
-    Write-Host "[4] Relatório e atualizar grupos (aplica)"
-    Write-Host "[5] Testar API da Adobe"
-    Write-Host "[6] Ver/editar configuração"
-    Write-Host "[0] Sair"
-    $op = Read-Host "Opção"
+    Write-Host "[1] Refresh dashboard"
+    Write-Host "[2] Create patch package for the new version (rings)"
+    Write-Host "[3] Group report (simulation)"
+    Write-Host "[4] Group report and update groups (apply)"
+    Write-Host "[5] Test the Adobe API"
+    Write-Host "[6] View/edit configuration"
+    Write-Host "[7] Create full package (exceptions / new devices)"
+    Write-Host "[0] Exit"
+    $op = Read-Host "Option"
 
     try {
         switch ($op) {
-            '1' { $cfg = Get-MenuConfig; Show-Painel -Cfg $cfg }
-            '2' { Invoke-CriarPacote -Cfg $cfg }
-            '7' { Invoke-CriarCompleto -Cfg $cfg }
-            '3' { Invoke-Relatorio -Cfg $cfg -Aplicar $false }
-            '4' { Invoke-Relatorio -Cfg $cfg -Aplicar $true }
+            '1' { $cfg = Get-MenuConfig; Show-Dashboard -Cfg $cfg }
+            '2' { Invoke-CreatePatchPackage -Cfg $cfg }
+            '3' { Invoke-Report -Cfg $cfg -Apply $false }
+            '4' { Invoke-Report -Cfg $cfg -Apply $true }
             '5' {
                 $a = Get-AdobeLatest
-                if ($a.Ok) { Write-Host "API OK - última versão: $($a.Versao)" -ForegroundColor Green }
-                else       { Write-Host "API INDISPONÍVEL: $($a.Erro)" -ForegroundColor Red }
+                if ($a.Ok) { Write-Host "API OK - latest version: $($a.Version)" -ForegroundColor Green }
+                else       { Write-Host "API UNAVAILABLE: $($a.Error)" -ForegroundColor Red }
             }
             '6' { Show-Config -Cfg $cfg; $cfg = Get-MenuConfig }
+            '7' { Invoke-CreateFullPackage -Cfg $cfg }
             '0' { return }
-            default { Write-Host "Opção inválida." -ForegroundColor Yellow }
+            default { Write-Host "Invalid option." -ForegroundColor Yellow }
         }
     } catch {
-        Write-Host "Erro: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
     }
 }

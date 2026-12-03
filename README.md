@@ -60,10 +60,10 @@ A closed loop in which each component has a single responsibility and feeds the 
 |---|---|---|
 | [`Start-AdobeReaderMenu.ps1`](Start-AdobeReaderMenu.ps1) | Admin workstation | Status dashboard and single entry point |
 | [`remediation/`](docs/remediation.md) | Endpoints (daily) | Audits version and updater health; repairs the update mechanism |
-| [`packaging/New-AdobeReaderIntunePackage.ps1`](docs/empacotamento.md) | Admin workstation | **Patch package:** MSP as Win32 app, deployed in rings |
-| [`packaging/New-AdobeReaderFullPackage.ps1`](docs/empacotamento.md#pacote-completo-exceções-e-máquinas-novas) | Admin workstation | **Full package:** baseline + latest MSP, for exceptions and new devices |
-| [`packaging/full/`](docs/empacotamento.md#scripts-do-endpoint-packagingfull) | Endpoints | Full install and uninstall, with CMTrace logging |
-| [`reporting/Get-AdobeReaderGroupReport.ps1`](docs/relatorio.md) | Admin workstation | Compliance report, package install status and exception queue |
+| [`packaging/New-AdobeReaderIntunePackage.ps1`](docs/packaging.md) | Admin workstation | **Patch package:** MSP as Win32 app, deployed in rings |
+| [`packaging/New-AdobeReaderFullPackage.ps1`](docs/packaging.md#full-package-exceptions-and-new-devices) | Admin workstation | **Full package:** baseline + latest MSP, for exceptions and new devices |
+| [`packaging/full/`](docs/packaging.md#endpoint-scripts-packagingfull) | Endpoints | Full install and uninstall, with CMTrace logging |
+| [`reporting/Get-AdobeReaderGroupReport.ps1`](docs/reporting.md) | Admin workstation | Compliance report, package install status and exception queue |
 
 ## Quick start
 
@@ -79,24 +79,22 @@ notepad .\config\settings.local.psd1   # pilot group, report groups, full packag
 .\Start-AdobeReaderMenu.ps1
 ```
 
-Menu dashboard (illustrative values; the interface is in Portuguese):
+Menu dashboard (illustrative values):
 
 ```
-Última versão Adobe : 26.3.22110 (API OK)
-Pacote no Intune    : 26.3.22110 - criado em 01/12/2026
-   Piloto-Adobe        required  disponível: imediato          prazo: imediato
-   All Devices         required  disponível: 08/12/2026 08:00  prazo: 10/12/2026 08:00
-Remediation         : 18240 OK | 312 com problema | 290 corrigidos | 9 Recurred
+Latest Adobe version : 26.003.22110 (API OK)
+Intune package       : 26.003.22110 - created 2026-12-01
+   Pilot-AdobeReader    required  available: immediately       deadline: immediately
+   All Devices          required  available: 2026-12-08 08:00  deadline: 2026-12-10 08:00
+Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred
 ```
 
 ## Documentation
 
-Detailed documentation (in Portuguese):
-
-- [Menu and configuration](docs/menu-e-configuracao.md)
+- [Menu and configuration](docs/menu-and-configuration.md)
 - [Remediation: detection and remediation](docs/remediation.md)
-- [Packaging: patch and full package](docs/empacotamento.md)
-- [Reporting and exception queue](docs/relatorio.md)
+- [Packaging: patch and full package](docs/packaging.md)
+- [Reporting and exception queue](docs/reporting.md)
 
 ## Requirements
 

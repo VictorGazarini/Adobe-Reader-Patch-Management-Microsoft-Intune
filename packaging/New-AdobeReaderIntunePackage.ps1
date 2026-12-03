@@ -1,53 +1,52 @@
 #Requires -Modules IntuneWin32App
 <#
 .SYNOPSIS
-    Baixa o MSP mais recente do Adobe Acrobat Reader DC, cria o Win32 app no Intune
-    e configura supersedence sobre a versao anterior.
+    Downloads the latest Adobe Acrobat Reader DC MSP, creates the Win32 app in Intune
+    and configures supersedence over the previous version.
 .DESCRIPTION
-    - Consulta a ultima versao na API do Reader Download Center (rdc.adobe.io)
-    - Idempotente: se a versao ja existir no Intune, nao faz nada
-    - Cria o app com comando de instalacao, regra de deteccao e requisitos
-    - Supersedence (Update) sobre o pacote anterior, mantendo a cadeia curta
-    - Implantacao em aneis:
-        Anel 0 (piloto)   : Required, disponivel na hora
-        Anel 1 (parque)   : Required para All Devices (piloto excluido),
-                            disponivel apos -RingDelayDays (janela para o ARM atualizar sozinho)
-    - Remove as atribuicoes do pacote anterior (o novo ja o substitui)
-    - Limpeza de pacotes antigos e opcional
+    - Queries the latest version from the Reader Download Center API (rdc.adobe.io)
+    - Idempotent: if the version already exists in Intune, nothing happens
+    - Creates the app with install command, detection rule and requirements
+    - Supersedence (Update) over the previous package, keeping the chain short
+    - Ring deployment:
+        Ring 0 (pilot) : Required, available immediately
+        Ring 1 (fleet) : Required for All Devices (pilot excluded),
+                         available after -RingDelayDays (window for ARM to update on its own)
+    - Removes the previous package's assignments (the new one supersedes it)
+    - Cleanup of old packages is optional
 .EXAMPLE
-    # So cria o pacote (sem atribuir)
+    # Create the package only (no assignments)
     .\New-AdobeReaderIntunePackage.ps1
 .EXAMPLE
-    # Cria e implanta em aneis: piloto na hora, parque apos 7 dias
+    # Create and deploy in rings: pilot immediately, fleet after 7 days
     .\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<group-id>"
 .EXAMPLE
-    # Reader 64 bits MUI
+    # 64-bit MUI Reader
     .\New-AdobeReaderIntunePackage.ps1 -Arch x64 -Language MUI
 #>
 param(
-    # Padrao do parque: Reader 32 bits de idioma unico (pt-BR)
+    # Fleet default: 32-bit, single-language Reader (e.g. pt-BR)
     [ValidateSet('x64','x86')]
     [string]$Arch       = 'x86',
-    # MUI = instalacao multilingue | Single = idioma unico (ex.: pt-BR). Single so existe para x86.
+    # MUI = multilingual installation | Single = single language. Single exists only for x86.
     [ValidateSet('MUI','Single')]
     [string]$Language   = 'Single',
-    # Padrao: "organizations" = o tenant vem da conta usada no login.
+    # Default "organizations": the tenant comes from the account used to sign in.
     [string]$TenantId   = "organizations",
-    # Padrao: app "Microsoft Graph Command Line Tools", o mesmo usado pelo Connect-MgGraph.
-    # Autentica com o seu usuario, sem precisar criar app registration.
+    # Default: "Microsoft Graph Command Line Tools", the same app used by Connect-MgGraph.
+    # Signs in with your own account, no app registration required.
     [string]$ClientId   = "14d82eec-204b-4c2f-b7e8-296a70dab67e",
     [string]$WorkDir    = "C:\Temp\AdobeReaderPkg",
-    # Aneis. Sem -PilotGroupId o pacote e criado sem nenhuma atribuicao.
-    [string]$PilotGroupId   = "",    # ObjectId do grupo piloto (anel 0)
-    [int]$RingDelayDays     = 7,     # dias ate o parque receber (janela do ARM). Alinhar com a carencia da deteccao.
-    [int]$DeadlineDays      = 2,     # dias extras, apos a disponibilidade, ate o prazo final de instalacao
-    [switch]$NoAllDevices,           # so atribui ao piloto (nao cria o anel do parque)
-    [switch]$CleanupOld              # opcional: apaga pacotes antigos, mantem os 2 ultimos
+    # Rings. Without -PilotGroupId the package is created without any assignment.
+    [string]$PilotGroupId   = "",    # ObjectId of the pilot group (ring 0)
+    [int]$RingDelayDays     = 7,     # days until the fleet receives it (ARM window). Keep aligned with the detection grace period.
+    [int]$DeadlineDays      = 2,     # extra days, after availability, until the installation deadline
+    [switch]$NoAllDevices,           # assign to the pilot only (no fleet ring)
+    [switch]$CleanupOld              # optional: delete old packages, keep the latest 2
 )
 
 $ErrorActionPreference = 'Stop'
-# A barra de progresso deixa o Invoke-WebRequest/RestMethod MUITO mais lento no PowerShell 5.1
-# (inclusive no upload em blocos feito pelo modulo).
+# The progress bar makes Invoke-WebRequest/RestMethod MUCH slower on Windows PowerShell 5.1.
 $ProgressPreference = 'SilentlyContinue'
 $timer = [Diagnostics.Stopwatch]::StartNew()
 function Write-Step($msg) { Write-Host ("[{0:mm\:ss}] {1}" -f $timer.Elapsed, $msg) }
@@ -57,12 +56,12 @@ $namePrefix = "Adobe Acrobat Reader Update"
 $nameSuffix = "($Arch $Language)"
 
 if ($Arch -eq 'x64' -and $Language -eq 'Single') {
-    throw "O Reader 64 bits so e distribuido como MUI. Use -Language MUI ou -Arch x86."
+    throw "64-bit Reader is only distributed as MUI. Use -Language MUI or -Arch x86."
 }
 $mspSuffix = if ($Language -eq 'MUI') { "_MUI" } else { "" }
 
-# O modulo IntuneWin32App faz parse de datas no formato en-US (Test-AccessToken).
-# Em Windows pt-BR isso falha com "Parse com 3 argumentos". Forca en-US durante a execucao.
+# The IntuneWin32App module parses dates in en-US format (Test-AccessToken).
+# On non-English Windows this fails with "Parse with 3 arguments". Force en-US while running.
 $originalCulture   = [Threading.Thread]::CurrentThread.CurrentCulture
 $originalUICulture = [Threading.Thread]::CurrentThread.CurrentUICulture
 $enUS = [Globalization.CultureInfo]::GetCultureInfo("en-US")
@@ -71,33 +70,32 @@ $enUS = [Globalization.CultureInfo]::GetCultureInfo("en-US")
 
 try {
 
-# --- 1) Ultima versao na Adobe ---
+# --- 1) Latest version from Adobe ---
 $api    = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
-$latest = (Invoke-RestMethod -Uri $api -UseBasicParsing).products.reader[0].version   # ex: 25.001.20756
-$verNum = $latest -replace '\.', ''                                                    # ex: 2500120756
-$detVer = ([version]$latest).ToString()                                                # ex: 25.1.20756
-Write-Step "Ultima versao Adobe: $latest"
+$latest = (Invoke-RestMethod -Uri $api -UseBasicParsing).products.reader[0].version   # e.g. 26.003.22110
+$verNum = $latest -replace '\.', ''                                                    # e.g. 2600322110
+$detVer = ([version]$latest).ToString()                                                # e.g. 26.3.22110
+Write-Step "Latest Adobe version: $latest"
 
-# --- 2) Conecta no Intune e checa se ja existe ---
+# --- 2) Connect to Intune and check whether it already exists ---
 Connect-MSIntuneGraph -TenantID $TenantId -ClientID $ClientId -Interactive
 $displayName = "$namePrefix $latest $nameSuffix"
+Write-Step "Connected to Intune"
 
-Write-Step "Conectado ao Intune"
-
-# Uma unica consulta: serve para checar duplicidade e achar as versoes anteriores
+# A single query: checks for duplicates and finds previous versions
 $existingApps = @(Get-IntuneWin32App -DisplayName $namePrefix -WarningAction SilentlyContinue |
     Where-Object { $_.displayName -like "$namePrefix * $nameSuffix" })
 
 if ($existingApps | Where-Object { $_.displayName -eq $displayName }) {
-    Write-Step "Ja existe no Intune: $displayName - nada a fazer."
+    Write-Step "Already exists in Intune: $displayName - nothing to do."
     return
 }
 
-# Pacotes anteriores (mesmo padrao de nome, arquitetura e idioma), do mais novo para o mais antigo
+# Previous packages (same name pattern, architecture and language), newest first
 $previousApps = @($existingApps | Where-Object { $_.displayVersion } |
     Sort-Object { [version]$_.displayVersion } -Descending)
 
-# --- 3) Baixa o MSP ---
+# --- 3) Download the MSP ---
 if ($Arch -eq 'x64') {
     $mspName = "AcroRdrDCx64Upd$verNum`_MUI.msp"
     $mspUrl  = "https://ardownload2.adobe.com/pub/adobe/acrobat/win/AcrobatDC/$verNum/$mspName"
@@ -110,70 +108,70 @@ if ($Arch -eq 'x64') {
     $exeName = "AcroRd32.exe"
 }
 
-# Pastas separadas por versao + arquitetura + idioma (evita misturar MSPs no mesmo pacote)
+# Separate folders per version + architecture + language (never mixes MSPs in one package)
 $pkgKey  = "$verNum-$Arch-$Language"
 $srcDir  = Join-Path $WorkDir "Source\$pkgKey"
 $outDir  = Join-Path $WorkDir "Output\$pkgKey"
 $mspPath = Join-Path $srcDir $mspName
 New-Item -ItemType Directory -Path $srcDir, $outDir -Force | Out-Null
 
-# Reaproveita o MSP se ja foi baixado numa execucao anterior
+# Reuse the MSP if it was downloaded by a previous run
 if ((Test-Path $mspPath) -and (Get-Item $mspPath).Length -gt 0) {
-    Write-Step "MSP ja baixado, reaproveitando: $mspPath"
+    Write-Step "MSP already downloaded, reusing: $mspPath"
 } else {
-    Write-Step "Baixando $mspUrl"
+    Write-Step "Downloading $mspUrl"
     Remove-Item "$mspPath.part" -Force -ErrorAction SilentlyContinue
     try {
-        # BITS e bem mais rapido que Invoke-WebRequest para arquivos grandes
+        # BITS is much faster than Invoke-WebRequest for large files
         Start-BitsTransfer -Source $mspUrl -Destination "$mspPath.part" -ErrorAction Stop
     } catch {
-        Write-Step "BITS indisponivel ($($_.Exception.Message)); usando Invoke-WebRequest"
+        Write-Step "BITS unavailable ($($_.Exception.Message)); falling back to Invoke-WebRequest"
         Invoke-WebRequest -Uri $mspUrl -OutFile "$mspPath.part" -UseBasicParsing
     }
-    # So vira .msp depois de completo: um download interrompido nunca e reaproveitado
+    # Renamed to .msp only when complete: an interrupted download is never reused
     Move-Item "$mspPath.part" $mspPath -Force
-    Write-Step ("Download concluido ({0:N0} MB)" -f ((Get-Item $mspPath).Length / 1MB))
+    Write-Step ("Download completed ({0:N0} MB)" -f ((Get-Item $mspPath).Length / 1MB))
 }
 
-# --- 4) Empacota ---
-# Usa o IntuneWinAppUtil.exe da pasta do script, se existir; senao o modulo baixa sozinho.
+# --- 4) Package ---
+# Uses IntuneWinAppUtil.exe from the script folder when present; otherwise the module downloads it.
 $pkgParams = @{ SourceFolder = $srcDir; SetupFile = $mspName; OutputFolder = $outDir }
 $localUtil = Join-Path $PSScriptRoot "IntuneWinAppUtil.exe"
 if (Test-Path $localUtil) {
     $pkgParams.IntuneWinAppUtilPath = $localUtil
-    Write-Host "Usando $localUtil"
+    Write-Step "Using $localUtil"
 }
-# Remove .intunewin de execucoes anteriores que falharam no upload
+# Remove .intunewin files left by previous runs that failed during upload
 Get-ChildItem $outDir -Filter *.intunewin -ErrorAction SilentlyContinue | Remove-Item -Force
-Write-Step "Empacotando"
+Write-Step "Packaging"
 $pkg = New-IntuneWin32AppPackage @pkgParams
-Write-Step ("Pacote gerado: " + $pkg.Path)
+Write-Step ("Package created: " + $pkg.Path)
 
-# --- 5) Regras ---
-# Deteccao: versao do executavel >= ultima versao
+# --- 5) Rules ---
+# Detection: executable version >= latest version
 $detection = New-IntuneWin32AppDetectionRuleFile -Version `
     -Path $exeDir -FileOrFolder $exeName `
     -Operator greaterThanOrEqual -VersionValue $detVer `
     -Check32BitOn64System $false
 
-# Requisito base: arquitetura do WINDOWS (nao do Reader). O Reader 32 bits roda em
-# Windows 64 bits, entao usar $Arch aqui bloquearia o pacote x86 em todo o parque.
+# Base requirement: WINDOWS architecture (not Reader's). 32-bit Reader runs on 64-bit
+# Windows, so using $Arch here would block the x86 package across the whole fleet.
 $requirement = New-IntuneWin32AppRequirementRule -Architecture "x64" `
     -MinimumSupportedWindowsRelease "W10_21H2"
 
-# Requisito extra: so aplica onde o Reader ja existe (nunca instala do zero)
+# Additional requirement: apply only where Reader is already installed (never installs from scratch)
 $reqReader = New-IntuneWin32AppRequirementRuleFile -Existence `
     -Path $exeDir -FileOrFolder $exeName `
     -DetectionType exists -Check32BitOn64System $false
 
-# --- 6) Cria o app no Intune ---
-# Log do msiexec na pasta de logs do Intune: sai junto no "Collect diagnostics"
+# --- 6) Create the app in Intune ---
+# msiexec log in the Intune logs folder: collected by "Collect diagnostics"
 $msiLog = "C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\AdobeReaderMSP_$verNum.log"
-Write-Step "Enviando para o Intune (upload + commit)"
+Write-Step "Uploading to Intune (upload + commit)"
 
 $app = Add-IntuneWin32App -FilePath $pkg.Path `
     -DisplayName $displayName `
-    -Description "Patch cumulativo do Adobe Acrobat Reader DC $latest (Continuous). Gerado automaticamente." `
+    -Description "Cumulative patch for Adobe Acrobat Reader DC $latest (Continuous track). Generated automatically." `
     -Publisher "Adobe" `
     -AppVersion $latest `
     -InstallExperience system `
@@ -184,36 +182,36 @@ $app = Add-IntuneWin32App -FilePath $pkg.Path `
     -InstallCommandLine "msiexec.exe /p `"$mspName`" /qn /norestart REBOOT=ReallySuppress /L*v `"$msiLog`"" `
     -UninstallCommandLine "cmd.exe /c exit 0"
 
-Write-Step "App criado: $($app.id)"
+Write-Step "App created: $($app.id)"
 
-# --- 7) Supersedence sobre a versao anterior ---
+# --- 7) Supersedence over the previous version ---
 if ($previousApps.Count -gt 0) {
     $prev = $previousApps[0]
-    Write-Host "Configurando supersedence: $displayName substitui $($prev.displayName)"
+    Write-Step "Configuring supersedence: $displayName supersedes $($prev.displayName)"
 
     $sup = New-IntuneWin32AppSupersedence -ID $prev.id -SupersedenceType "Update"
     Add-IntuneWin32AppSupersedence -ID $app.id -Supersedence $sup
 
-    # Mantem a cadeia curta: o anterior deixa de substituir o mais antigo
+    # Keep the chain short: the previous app no longer supersedes the older one
     try {
         Remove-IntuneWin32AppSupersedence -ID $prev.id -ErrorAction Stop
-        Write-Host "Supersedence antiga removida de $($prev.displayName)"
+        Write-Step "Old supersedence removed from $($prev.displayName)"
     } catch {
-        Write-Host "Sem supersedence antiga em $($prev.displayName) (ok)"
+        Write-Step "No old supersedence on $($prev.displayName) (ok)"
     }
 } else {
-    Write-Host "Nenhuma versao anterior encontrada - sem supersedence."
+    Write-Step "No previous version found - no supersedence."
 }
 
-# --- 8) Aneis de implantacao ---
+# --- 8) Deployment rings ---
 if ($PilotGroupId) {
-    # Anel 0 - piloto: disponivel e com prazo imediatos
+    # Ring 0 - pilot: immediate availability and deadline
     Add-IntuneWin32AppAssignmentGroup -Include -ID $app.id -GroupID $PilotGroupId `
         -Intent required -Notification showReboot -DeliveryOptimizationPriority notConfigured
-    Write-Step "Anel 0 (piloto): $PilotGroupId - imediato"
+    Write-Step "Ring 0 (pilot): $PilotGroupId - immediate"
 
     if (-not $NoAllDevices) {
-        # Anel 1 - parque: so depois da janela do ARM. Horario local de cada maquina.
+        # Ring 1 - fleet: only after the ARM window. Device local time.
         $available = (Get-Date).Date.AddDays($RingDelayDays).AddHours(8)
         $deadline  = $available.AddDays($DeadlineDays)
 
@@ -221,30 +219,30 @@ if ($PilotGroupId) {
             -AvailableTime $available -DeadlineTime $deadline -UseLocalTime $true `
             -DeliveryOptimizationPriority notConfigured
 
-        # O piloto ja recebeu no anel 0: excluido do anel do parque
+        # The pilot already received it in ring 0: excluded from the fleet ring
         Add-IntuneWin32AppAssignmentGroup -Exclude -ID $app.id -GroupID $PilotGroupId
 
-        Write-Step ("Anel 1 (All Devices): disponivel em {0:dd/MM/yyyy HH:mm}, prazo {1:dd/MM/yyyy HH:mm}" -f $available, $deadline)
+        Write-Step ("Ring 1 (All Devices): available {0:yyyy-MM-dd HH:mm}, deadline {1:yyyy-MM-dd HH:mm}" -f $available, $deadline)
     }
 
-    # O pacote anterior foi substituido: tira as atribuicoes dele para nao ficarem
-    # dois Required ativos (maquinas antigas iriam instalar a versao anterior primeiro)
+    # The previous package was superseded: remove its assignments so there are not two
+    # active Required apps (outdated devices would install the previous version first)
     if ($previousApps.Count -gt 0) {
         try {
             Remove-IntuneWin32AppAssignment -ID $previousApps[0].id -ErrorAction Stop
-            Write-Step "Atribuicoes removidas de $($previousApps[0].displayName)"
+            Write-Step "Assignments removed from $($previousApps[0].displayName)"
         } catch {
-            Write-Step "Nao foi possivel remover atribuicoes de $($previousApps[0].displayName): $($_.Exception.Message)"
+            Write-Step "Unable to remove assignments from $($previousApps[0].displayName): $($_.Exception.Message)"
         }
     }
 } else {
-    Write-Step "Sem -PilotGroupId: pacote criado SEM atribuicoes."
+    Write-Step "No -PilotGroupId: package created WITHOUT assignments."
 }
 
-# --- 9) Limpeza opcional: mantem so o novo + o anterior ---
+# --- 9) Optional cleanup: keep only the new + the previous package ---
 if ($CleanupOld -and $previousApps.Count -gt 1) {
     foreach ($old in $previousApps[1..($previousApps.Count - 1)]) {
-        Write-Host "Removendo pacote antigo: $($old.displayName)"
+        Write-Step "Removing old package: $($old.displayName)"
         Remove-IntuneWin32App -ID $old.id
     }
 }

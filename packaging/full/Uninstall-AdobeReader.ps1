@@ -1,16 +1,17 @@
 <#
 .SYNOPSIS
-    Desinstalacao do Adobe Acrobat Reader DC. Roda no endpoint como SYSTEM.
+    Uninstalls Adobe Acrobat Reader DC. Runs on the endpoint as SYSTEM.
 .DESCRIPTION
-    1. Fecha Reader e ARM
-    2. Desinstala o codigo de produto (padrao: Reader DC pt-BR) com novas tentativas para o 1618
-    3. Limpa a chave de Uninstall SOMENTE se ela for orfa (o MSI respondeu 1605 =
-       produto nao registrado, mas a chave ainda existe). Se o msiexec falhar por
-       outro motivo, a chave NAO e apagada e o script termina com erro: apagar so
-       a chave esconderia a falha e deixaria o Windows Installer inconsistente.
-    4. (Opcional) Remove o marcador de registro gravado pela instalacao
+    1. Closes Reader and ARM
+    2. Uninstalls the product code (default: Reader DC pt-BR), retrying on 1618
+    3. Removes the Uninstall registry key ONLY when it is orphaned (Windows Installer
+       returned 1605 = product not registered, but the key still exists). If msiexec
+       fails for any other reason, the key is NOT deleted and the script exits with an
+       error: deleting only the key would hide the failure and leave Windows Installer
+       in an inconsistent state.
+    4. (Optional) Removes the registry marker written by the installation
 
-    Codigos de saida: 0 = sucesso | 3010 = sucesso, reinicio pendente | 1 = erro
+    Exit codes: 0 = success | 3010 = success, reboot pending | 1 = error
 #>
 param(
     [string]$ProductCode    = "{AC76BA86-7AD7-1046-7B44-AC0F074E4100}",
@@ -24,7 +25,7 @@ $script:HasError     = $false
 $script:RebootNeeded = $false
 
 # =========================
-# LOG (CMTrace)
+# LOGGING (CMTrace)
 # =========================
 if (Test-Path $LogDir) {
     $logBaseDir = $LogDir
@@ -43,7 +44,7 @@ function Write-Log {
     Add-Content -Path $cmLog -Value $line -Encoding Unicode
 }
 
-Write-Log "==== Inicio da desinstalacao do Adobe Reader ===="
+Write-Log "==== Adobe Reader uninstallation started ===="
 
 $regPathsBase = @(
     "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -52,48 +53,48 @@ $regPathsBase = @(
 $arpKeys = @($regPathsBase | ForEach-Object { Join-Path $_ $ProductCode } | Where-Object { Test-Path $_ })
 
 if (-not $arpKeys) {
-    Write-Log "Produto $ProductCode nao encontrado. Nada a desinstalar."
+    Write-Log "Product $ProductCode not found. Nothing to uninstall."
 } else {
-    Write-Log "Produto $ProductCode encontrado. Iniciando desinstalacao..."
+    Write-Log "Product $ProductCode found. Uninstalling..."
     Get-Process -Name "AcroRd32", "Acrobat", "AdobeARM" -ErrorAction SilentlyContinue | Stop-Process -Force
 
     # =========================
-    # DESINSTALACAO COM NOVAS TENTATIVAS
-    # Rotulo: dentro do switch, "break" sozinho sai so do switch.
+    # UNINSTALL WITH RETRIES
+    # Label: inside a switch, a bare "break" only leaves the switch.
     # =========================
     $delay = 3
     $maxAttempts = 4
     $exit = $null
-    :tentativas for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    :attempts for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         $proc = Start-Process "msiexec.exe" -ArgumentList "/x $ProductCode /qn /norestart REBOOT=ReallySuppress" -Wait -PassThru
         $exit = $proc.ExitCode
         switch ($exit) {
-            0       { Write-Log "Produto removido com sucesso"; break tentativas }
-            3010    { Write-Log "Produto removido (reinicio pendente)" -Severity 2; $script:RebootNeeded = $true; break tentativas }
-            1605    { Write-Log "O Windows Installer nao tem o produto registrado (1605)" -Severity 2; break tentativas }
+            0       { Write-Log "Product removed successfully"; break attempts }
+            3010    { Write-Log "Product removed (reboot pending)" -Severity 2; $script:RebootNeeded = $true; break attempts }
+            1605    { Write-Log "Windows Installer has no record of the product (1605)" -Severity 2; break attempts }
             1618    {
-                Write-Log "MSI ocupado (1618), tentativa $attempt/$maxAttempts" -Severity 2
+                Write-Log "Windows Installer busy (1618), attempt $attempt/$maxAttempts" -Severity 2
                 if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds $delay; $delay = [Math]::Min($delay * 2, 30) }
             }
-            default { Write-Log "Erro no msiexec (ExitCode $exit)" -Severity 3; break tentativas }
+            default { Write-Log "msiexec error (ExitCode $exit)" -Severity 3; break attempts }
         }
     }
 
     if ($exit -notin 0, 3010, 1605) {
         $script:HasError = $true
-        Write-Log "Desinstalacao falhou (ExitCode $exit). A chave de registro NAO foi apagada para nao esconder a falha." -Severity 3
+        Write-Log "Uninstallation failed (ExitCode $exit). The registry key was NOT deleted so the failure is not hidden." -Severity 3
     }
 
     # =========================
-    # LIMPEZA DE CHAVE ORFA (so quando o MSI nao conhece o produto)
+    # ORPHANED KEY CLEANUP (only when Windows Installer does not know the product)
     # =========================
     if ($exit -eq 1605) {
         foreach ($k in $regPathsBase | ForEach-Object { Join-Path $_ $ProductCode } | Where-Object { Test-Path $_ }) {
             try {
                 Remove-Item -Path $k -Recurse -Force -ErrorAction Stop
-                Write-Log "Chave orfa removida: $k"
+                Write-Log "Orphaned key removed: $k"
             } catch {
-                Write-Log "Falha ao remover chave orfa $k : $($_.Exception.Message)" -Severity 3
+                Write-Log "Failed to remove orphaned key $k : $($_.Exception.Message)" -Severity 3
                 $script:HasError = $true
             }
         }
@@ -101,25 +102,25 @@ if (-not $arpKeys) {
 }
 
 # =========================
-# MARCADOR (opcional)
+# MARKER (optional)
 # =========================
 if ($MarkerKey -and (Test-Path $MarkerKey)) {
     try {
         Remove-Item -Path $MarkerKey -Recurse -Force -ErrorAction Stop
-        Write-Log "Marcador removido: $MarkerKey"
+        Write-Log "Marker removed: $MarkerKey"
     } catch {
-        Write-Log "Falha ao remover o marcador: $($_.Exception.Message)" -Severity 3
+        Write-Log "Failed to remove the marker: $($_.Exception.Message)" -Severity 3
         $script:HasError = $true
     }
 }
 
 if ($script:HasError) {
-    Write-Log "Desinstalacao finalizada com ERROS" -Severity 3
+    Write-Log "Uninstallation finished with ERRORS" -Severity 3
     exit 1
 }
 if ($script:RebootNeeded) {
-    Write-Log "Desinstalacao finalizada com SUCESSO (reinicio pendente)"
+    Write-Log "Uninstallation finished SUCCESSFULLY (reboot pending)"
     exit 3010
 }
-Write-Log "Desinstalacao finalizada com SUCESSO"
+Write-Log "Uninstallation finished SUCCESSFULLY"
 exit 0

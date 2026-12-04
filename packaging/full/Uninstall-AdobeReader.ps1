@@ -20,6 +20,19 @@ param(
     [string]$MarkerKey      = ""
 )
 
+# Intune runs Win32 install commands from a 32-bit process. In 32-bit PowerShell,
+# HKLM:\SOFTWARE\...\Uninstall is redirected to WOW6432Node, so 64-bit products
+# (e.g. "Adobe Acrobat (64-bit)") are invisible. Relaunch in 64-bit PowerShell.
+if ($env:PROCESSOR_ARCHITEW6432 -eq "AMD64" -and $PSCommandPath) {
+    $ps64 = Join-Path $env:WINDIR "SysNative\WindowsPowerShell\v1.0\powershell.exe"
+    if (Test-Path $ps64) {
+        $relaunch = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+        foreach ($p in $PSBoundParameters.GetEnumerator()) { $relaunch += "-$($p.Key)"; $relaunch += "`"$($p.Value)`"" }
+        $proc = Start-Process -FilePath $ps64 -ArgumentList $relaunch -Wait -PassThru -NoNewWindow
+        exit $proc.ExitCode
+    }
+}
+
 $ErrorActionPreference = "Stop"
 $script:HasError     = $false
 $script:RebootNeeded = $false

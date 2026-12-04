@@ -125,7 +125,7 @@ function Get-PackageInfo {
 
     $suffix = "($($Cfg.Adobe.Arch) $($Cfg.Adobe.Language))"
     $p = $Cfg.Package.Prefix -replace "'", "''"
-    $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=startswith(displayName,'$p')&`$select=id,displayName,displayVersion,createdDateTime"
+    $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=startswith(displayName,'$p')"   # no $select: displayVersion only exists on derived types (win32LobApp); selecting it on mobileApps returns 400
     $apps = @(Invoke-GraphGet -Uri $uri | Where-Object { $_.displayName -like "* $suffix" })
     if (-not $apps) { return $null }
 

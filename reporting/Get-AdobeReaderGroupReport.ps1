@@ -469,7 +469,7 @@ function Get-PatchApp {
     param([Parameter(Mandatory)] [string]$Prefix, [Parameter(Mandatory)] $Latest)
 
     $p = $Prefix -replace "'", "''"
-    $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=startswith(displayName,'$p')&`$select=id,displayName,displayVersion"
+    $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=startswith(displayName,'$p')"   # no $select: displayVersion only exists on derived types (win32LobApp); selecting it on mobileApps returns 400
     $apps = @(Invoke-GraphPaged -Uri $uri | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.win32LobApp' -or -not $_.'@odata.type' })
     if (-not $apps) { return $null }
 

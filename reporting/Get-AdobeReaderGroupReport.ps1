@@ -468,9 +468,10 @@ function Get-PatchApp {
     # Finds the Win32 patch app for the latest version (or the newest one, if it does not exist yet)
     param([Parameter(Mandatory)] [string]$Prefix, [Parameter(Mandatory)] $Latest)
 
-    $p = $Prefix -replace "'", "''"
-    $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=startswith(displayName,'$p')"   # no $select: displayVersion only exists on derived types (win32LobApp); selecting it on mobileApps returns 400
-    $apps = @(Invoke-GraphPaged -Uri $uri | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.win32LobApp' -or -not $_.'@odata.type' })
+    # Intune only supports a limited set of filters on mobileApps (startswith is rejected with 400),
+    # so list the Win32 apps and filter by name on the client side.
+    $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=isof('microsoft.graph.win32LobApp')"
+    $apps = @(Invoke-GraphPaged -Uri $uri | Where-Object { $_.displayName -like "$Prefix*" })
     if (-not $apps) { return $null }
 
     $exact = @($apps | Where-Object { $_.displayVersion -eq $Latest.Text })

@@ -124,9 +124,10 @@ function Get-PackageInfo {
     param($Cfg, [string]$Latest)
 
     $suffix = "($($Cfg.Adobe.Arch) $($Cfg.Adobe.Language))"
-    $p = $Cfg.Package.Prefix -replace "'", "''"
-    $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=startswith(displayName,'$p')"   # no $select: displayVersion only exists on derived types (win32LobApp); selecting it on mobileApps returns 400
-    $apps = @(Invoke-GraphGet -Uri $uri | Where-Object { $_.displayName -like "* $suffix" })
+    # Intune only supports a limited set of filters on mobileApps (startswith is rejected with 400),
+    # so list the Win32 apps and filter by name on the client side.
+    $uri = "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$filter=isof('microsoft.graph.win32LobApp')"
+    $apps = @(Invoke-GraphGet -Uri $uri | Where-Object { $_.displayName -like "$($Cfg.Package.Prefix)*" -and $_.displayName -like "* $suffix" })
     if (-not $apps) { return $null }
 
     $app = $apps | Sort-Object { try { [version]$_.displayVersion } catch { [version]'0.0' } } -Descending | Select-Object -First 1
@@ -199,7 +200,12 @@ function Show-Dashboard {
 
     try {
         Connect-GraphRead
+    } catch {
+        Write-Host ("Graph sign-in failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        return
+    }
 
+    try {
         $pkg = Get-PackageInfo -Cfg $Cfg -Latest $adobe.Version
         if (-not $pkg) {
             Write-Host "Intune package       : none found" -ForegroundColor Yellow
@@ -215,7 +221,11 @@ function Show-Dashboard {
                 Write-Host "   (no assignments)" -ForegroundColor Yellow
             }
         }
+    } catch {
+        Write-Host ("Intune package       : unavailable - {0}" -f $_.Exception.Message) -ForegroundColor Red
+    }
 
+    try {
         $rem = Get-RemediationInfo -Name $Cfg.Remediation.Name
         if (-not $rem) {
             Write-Host "Remediation          : (set Remediation.Name in the configuration)" -ForegroundColor DarkGray
@@ -226,7 +236,7 @@ function Show-Dashboard {
                 $rem.NoIssues, $rem.WithIssues, $rem.Fixed, $rem.Recurred, $rem.Failed, $rem.Pending)
         }
     } catch {
-        Write-Host ("Intune dashboard unavailable: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        Write-Host ("Remediation          : unavailable - {0}" -f $_.Exception.Message) -ForegroundColor Red
     }
 }
 

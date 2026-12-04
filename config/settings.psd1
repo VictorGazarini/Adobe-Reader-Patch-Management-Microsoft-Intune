@@ -16,7 +16,9 @@
     # Win32 patch package deployment rings
     Rings = @{
         PilotGroup    = ''    # name or ObjectId of the pilot group (ring 0)
-        RingDelayDays = 7     # days until the fleet (All Devices) receives it
+        FleetGroup    = ''    # name or ObjectId of the fleet group (ring 1) - your own scope, e.g. all workstations of your country
+                              # 'AllDevices' = tenant-wide All Devices (only if the tenant is managed by a single team)
+        RingDelayDays = 7     # days until the fleet group receives it
         DeadlineDays  = 2     # extra days until the installation deadline
     }
 

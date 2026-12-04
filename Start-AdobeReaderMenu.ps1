@@ -261,11 +261,17 @@ function Invoke-CreatePatchPackage {
 
     Write-Host ""
     Write-Host "[1] Pilot only (ring 0) - recommended for the first run"
-    Write-Host ("[2] Pilot + fleet (All Devices after {0} days, deadline +{1})" -f $Cfg.Rings.RingDelayDays, $Cfg.Rings.DeadlineDays)
+    $fleet = $Cfg.Rings.FleetGroup
+    $fleetText = if (-not $fleet) { "Rings.FleetGroup NOT SET" } elseif ($fleet -eq 'AllDevices') { "All Devices" } else { $fleet }
+    Write-Host ("[2] Pilot + fleet ({0} after {1} days, deadline +{2})" -f $fleetText, $Cfg.Rings.RingDelayDays, $Cfg.Rings.DeadlineDays)
     Write-Host "[3] Create the package only, without assignments"
     Write-Host "[0] Back"
     $op = Read-Host "Option"
     if ($op -notin '1', '2', '3') { return }
+    if ($op -eq '2' -and -not $fleet) {
+        Write-Host "Set Rings.FleetGroup (name or ObjectId of the group of your scope) in the configuration first." -ForegroundColor Red
+        return
+    }
 
     $params = @{
         Arch     = $Cfg.Adobe.Arch
@@ -277,12 +283,19 @@ function Invoke-CreatePatchPackage {
         $params.PilotGroupId  = Resolve-GroupId -Group $pilot
         $params.RingDelayDays = $Cfg.Rings.RingDelayDays
         $params.DeadlineDays  = $Cfg.Rings.DeadlineDays
-        if ($op -eq '1') { $params.NoAllDevices = $true }
+        if ($op -eq '1') { $params.NoFleet = $true }
+        if ($op -eq '2') {
+            $params.FleetGroupId = if ($fleet -eq 'AllDevices') { 'AllDevices' } else { Resolve-GroupId -Group $fleet }
+            if ($params.FleetGroupId -eq $params.PilotGroupId) {
+                Write-Host "Rings.FleetGroup and Rings.PilotGroup must be different groups." -ForegroundColor Red
+                return
+            }
+        }
     }
 
     $summary = switch ($op) {
         '1' { "Create the package and assign it ONLY to the pilot group '$pilot'." }
-        '2' { "Create the package and assign it to the pilot '$pilot' and to the WHOLE FLEET (All Devices) starting in $($Cfg.Rings.RingDelayDays) days." }
+        '2' { "Create the package and assign it to the pilot '$pilot' and to the fleet group '$fleetText' starting in $($Cfg.Rings.RingDelayDays) days." }
         '3' { "Create the package WITHOUT assignments." }
     }
     if (-not (Confirm-Action $summary)) { Write-Host "Cancelled."; return }

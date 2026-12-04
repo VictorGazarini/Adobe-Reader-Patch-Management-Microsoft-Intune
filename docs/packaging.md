@@ -7,7 +7,7 @@ Two Win32 packages are generated automatically: the **patch** package (fleet upd
 | Content | MSP only | Baseline (MSI + MST) + MSP + scripts |
 | Requires Reader installed | Yes | No |
 | Use | Fleet updates, in rings | Exceptions (1603/1642) and new devices |
-| Typical assignment | Pilot + All Devices | Exceptions group |
+| Typical assignment | Pilot + fleet group | Exceptions group |
 
 ## Patch package
 
@@ -23,9 +23,10 @@ Two Win32 packages are generated automatically: the **patch** package (fleet upd
 5. Configure **supersedence** (Update) over the previous package, keeping the chain at 2 apps
 6. With `-PilotGroupId`, deploy in **rings**:
    - **Ring 0 – pilot:** Required, available immediately
-   - **Ring 1 – All Devices** (pilot excluded): Required, available after `-RingDelayDays` (default 7) at 08:00 device local time, deadline `-DeadlineDays` (default 2) later
+   - **Ring 1 – fleet group** (`-FleetGroupId`): Required, available after `-RingDelayDays` (default 7) at 08:00 device local time, deadline `-DeadlineDays` (default 2) later. Use a group of your own scope (e.g. all workstations of your country): in a tenant shared with other countries or teams, All Devices would reach them too. `-FleetGroupId AllDevices` is accepted for tenants managed by a single team. Without `-FleetGroupId`, only the pilot is assigned
+   - The pilot is not excluded from ring 1: in Intune an exclusion overrides the inclusion of the same group and would cancel ring 0. Pilot devices are already up to date by day 7, so the detection rule skips them
    - Removes the previous package's assignments, so there are never two active Required apps
-   - `-NoAllDevices` assigns to the pilot only
+   - `-NoFleet` assigns to the pilot only
 7. Optionally remove old packages (`-CleanupOld`)
 
 Defaults: `-Arch x86 -Language Single` (32-bit, single-language Reader). For 64-bit Reader use `-Arch x64 -Language MUI`.
@@ -35,10 +36,10 @@ Defaults: `-Arch x86 -Language Single` (32-bit, single-language Reader). For 64-
 .\packaging\New-AdobeReaderIntunePackage.ps1
 
 # Create and deploy in rings: pilot immediately, fleet after 7 days
-.\packaging\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<group-id>"
+.\packaging\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<pilot-id>" -FleetGroupId "<fleet-id>"
 
 # Different fleet delay
-.\packaging\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<group-id>" -RingDelayDays 5
+.\packaging\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<pilot-id>" -FleetGroupId "<fleet-id>" -RingDelayDays 5
 ```
 
 ## Full package (exceptions and new devices)

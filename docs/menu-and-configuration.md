@@ -9,8 +9,7 @@
 Latest Adobe version : 26.003.22110 (API OK)
 Intune package       : 26.003.22110 - created 2026-12-01
    Pilot-AdobeReader                   required  available: immediately      deadline: immediately
-   All Devices                         required  available: 2026-12-08 08:00 deadline: 2026-12-10 08:00
-   Excluded: Pilot-AdobeReader         exclude   available: immediately      deadline: immediately
+   Workstations-Country                required  available: 2026-12-08 08:00 deadline: 2026-12-10 08:00
 Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred | 0 failed | 0 pending
 
 [1] Refresh dashboard
@@ -40,7 +39,7 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred | 0 f
 | Section | Key | Purpose |
 |---|---|---|
 | `Adobe` | `Arch`, `Language` | Reader installation used across the fleet (`x86` / `Single` by default) |
-| `Rings` | `PilotGroup`, `RingDelayDays`, `DeadlineDays` | Patch package deployment rings |
+| `Rings` | `PilotGroup`, `FleetGroup`, `RingDelayDays`, `DeadlineDays` | Patch package deployment rings. `FleetGroup` is the ring 1 group (your own scope). In tenants shared with other countries or teams, never use All Devices; `'AllDevices'` is accepted only for tenants managed by a single team |
 | `Package` | `Prefix`, `WorkDir` | App name prefix in Intune and local working folder |
 | `FullPackage` | `SourceDir`, `ProductCode`, `TargetGroups`, `LogDir`, `MarkerKey` | Full package baseline, detection and assignment |
 | `Report` | `QueryGroup`, `OutdatedGroup`, `ExceptionsGroup`, `RemoveCompliant`, `StaleSyncDays`, `InventorySource`, `OutputFolder` | Report defaults |

@@ -35,7 +35,7 @@ A closed loop in which each component has a single responsibility and feeds the 
 |---|---|---|
 | Day 0 | ARM (Adobe) | Starts updating every device that can reach Adobe |
 | Day 0 | Packaging | Creates the patch package in Intune; the **pilot ring** receives it immediately |
-| Day 7 | Intune | **All Devices** ring becomes available and installs only where the version is still outdated. Content is delivered from the Microsoft CDN with Delivery Optimization, so it also reaches devices without access to Adobe |
+| Day 7 | Intune | **Fleet group** ring becomes available and installs only where the version is still outdated. Content is delivered from the Microsoft CDN with Delivery Optimization, so it also reaches devices without access to Adobe |
 | Daily | Remediation | Audits each device; flags it as non-compliant only after both ARM **and** Intune have had their chance |
 | Weekly | Reporting | Places genuine failures into an exceptions group, with error code and root cause |
 | Continuous | Full package | Assigned to the exceptions group: removes non-standard installations and reinstalls the baseline from scratch |
@@ -45,7 +45,7 @@ A closed loop in which each component has a single responsibility and feeds the 
 ## Technical highlights
 
 - **Dynamic version baseline** from the Adobe Reader Download Center API, with an offline fallback based on binary age when the API is unreachable.
-- **Deployment rings:** immediate pilot and a delayed fleet-wide ring, with the pilot excluded from the broad ring and the previous package's assignments removed.
+- **Deployment rings:** immediate pilot and a delayed fleet ring targeting a configurable group (safe for tenants shared across countries or business units), with the previous package's assignments removed.
 - **Aligned grace period:** the Remediation detection fails a device only after the ring deadline, eliminating false *Recurred* states (the remediation triggers the updater, but installation takes minutes).
 - **Idempotent packaging:** scripts can run on a schedule; if the version already exists in Intune, nothing happens.
 - **Automatic supersedence** with a short chain, keeping well within Intune limits.
@@ -85,7 +85,7 @@ Menu dashboard (illustrative values):
 Latest Adobe version : 26.003.22110 (API OK)
 Intune package       : 26.003.22110 - created 2026-12-01
    Pilot-AdobeReader    required  available: immediately       deadline: immediately
-   All Devices          required  available: 2026-12-08 08:00  deadline: 2026-12-10 08:00
+   Workstations-Country required  available: 2026-12-08 08:00  deadline: 2026-12-10 08:00
 Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred
 ```
 

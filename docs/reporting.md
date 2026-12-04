@@ -132,7 +132,7 @@ reports\
 - `Microsoft.Graph.Authentication` module
 - Delegated permissions: `DeviceManagementManagedDevices.Read.All`, `DeviceManagementApps.Read.All` (also covers the package status), `Device.Read.All`, `GroupMember.Read.All` (`GroupMember.ReadWrite.All` when `-Simulate $false` and a target group is set)
 - The device list, the `Export` mode and the package status export download the report from an Azure blob (`*.blob.core.windows.net`). If the proxy blocks it, each one falls back to its paged Graph equivalent.
-- Before assigning the All Devices ring, confirm on a workstation that Delivery Optimization is active (`Get-DOConfig` → `DownloadMode: Lan`)
+- Before assigning the fleet ring, confirm on a workstation that Delivery Optimization is active (`Get-DOConfig` → `DownloadMode: Lan`)
 
 ## Notes
 

@@ -10,16 +10,18 @@
     - Supersedence (Update) over the previous package, keeping the chain short
     - Ring deployment:
         Ring 0 (pilot) : Required, available immediately
-        Ring 1 (fleet) : Required for All Devices (pilot excluded),
-                         available after -RingDelayDays (window for ARM to update on its own)
+        Ring 1 (fleet) : Required for the fleet group (-FleetGroupId),
+                         available after -RingDelayDays (window for ARM to update on its own).
+                         Use a group of your own scope: in a tenant shared with other
+                         countries or business units, "All Devices" would reach them too.
     - Removes the previous package's assignments (the new one supersedes it)
     - Cleanup of old packages is optional
 .EXAMPLE
     # Create the package only (no assignments)
     .\New-AdobeReaderIntunePackage.ps1
 .EXAMPLE
-    # Create and deploy in rings: pilot immediately, fleet after 7 days
-    .\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<group-id>"
+    # Create and deploy in rings: pilot immediately, fleet group after 7 days
+    .\New-AdobeReaderIntunePackage.ps1 -PilotGroupId "<pilot-id>" -FleetGroupId "<fleet-id>"
 .EXAMPLE
     # 64-bit MUI Reader
     .\New-AdobeReaderIntunePackage.ps1 -Arch x64 -Language MUI
@@ -39,9 +41,13 @@ param(
     [string]$WorkDir    = "C:\Temp\AdobeReaderPkg",
     # Rings. Without -PilotGroupId the package is created without any assignment.
     [string]$PilotGroupId   = "",    # ObjectId of the pilot group (ring 0)
+    # ObjectId of the fleet group (ring 1). "" = no fleet ring.
+    # "AllDevices" = tenant-wide All Devices (only for tenants managed by a single team).
+    [string]$FleetGroupId   = "",
     [int]$RingDelayDays     = 7,     # days until the fleet receives it (ARM window). Keep aligned with the detection grace period.
     [int]$DeadlineDays      = 2,     # extra days, after availability, until the installation deadline
-    [switch]$NoAllDevices,           # assign to the pilot only (no fleet ring)
+    [Alias('NoAllDevices')]
+    [switch]$NoFleet,                # assign to the pilot only (no fleet ring)
     [switch]$CleanupOld              # optional: delete old packages, keep the latest 2
 )
 
@@ -210,19 +216,31 @@ if ($PilotGroupId) {
         -Intent required -Notification showReboot -DeliveryOptimizationPriority notConfigured
     Write-Step "Ring 0 (pilot): $PilotGroupId - immediate"
 
-    if (-not $NoAllDevices) {
+    if ($NoFleet) {
+        Write-Step "Ring 1 (fleet): skipped (-NoFleet)."
+    } elseif (-not $FleetGroupId) {
+        Write-Step "Ring 1 (fleet): not assigned - no -FleetGroupId."
+    } else {
         # Ring 1 - fleet: only after the ARM window. Device local time.
         $available = (Get-Date).Date.AddDays($RingDelayDays).AddHours(8)
         $deadline  = $available.AddDays($DeadlineDays)
 
-        Add-IntuneWin32AppAssignmentAllDevices -ID $app.id -Intent required -Notification showReboot `
-            -AvailableTime $available -DeadlineTime $deadline -UseLocalTime $true `
-            -DeliveryOptimizationPriority notConfigured
-
-        # The pilot already received it in ring 0: excluded from the fleet ring
-        Add-IntuneWin32AppAssignmentGroup -Exclude -ID $app.id -GroupID $PilotGroupId
-
-        Write-Step ("Ring 1 (All Devices): available {0:yyyy-MM-dd HH:mm}, deadline {1:yyyy-MM-dd HH:mm}" -f $available, $deadline)
+        # The pilot is NOT excluded: in Intune an exclusion overrides the inclusion of the
+        # same group, so it would cancel ring 0. Pilot devices are already up to date by
+        # day 7, so the detection rule skips them.
+        if ($FleetGroupId -eq 'AllDevices') {
+            Add-IntuneWin32AppAssignmentAllDevices -ID $app.id -Intent required -Notification showReboot `
+                -AvailableTime $available -DeadlineTime $deadline -UseLocalTime $true `
+                -DeliveryOptimizationPriority notConfigured
+            $fleetLabel = "All Devices"
+        } else {
+            Add-IntuneWin32AppAssignmentGroup -Include -ID $app.id -GroupID $FleetGroupId `
+                -Intent required -Notification showReboot `
+                -AvailableTime $available -DeadlineTime $deadline -UseLocalTime $true `
+                -DeliveryOptimizationPriority notConfigured
+            $fleetLabel = $FleetGroupId
+        }
+        Write-Step ("Ring 1 (fleet {0}): available {1:yyyy-MM-dd HH:mm}, deadline {2:yyyy-MM-dd HH:mm}" -f $fleetLabel, $available, $deadline)
     }
 
     # The previous package was superseded: remove its assignments so there are not two

@@ -15,7 +15,7 @@
 <rect x="280" y="260" width="680" height="180" rx="16" fill="#F2F5F9" stroke="#8A8F98" stroke-width="2"/>
 <text x="298" y="290" font-size="18" font-weight="700" fill="#1F2933">Microsoft Intune / Entra ID</text>
 <rect x="298" y="304" width="313" height="34" rx="9" fill="#0B5CAD"/>
-<text x="454" y="326" text-anchor="middle" font-size="14" font-weight="600" fill="#FFFFFF">Win32: patch (pilot → All Devices)</text>
+<text x="454" y="326" text-anchor="middle" font-size="14" font-weight="600" fill="#FFFFFF">Win32: patch (pilot → fleet group)</text>
 <rect x="629" y="304" width="313" height="34" rx="9" fill="#0B5CAD"/>
 <text x="786" y="326" text-anchor="middle" font-size="14" font-weight="600" fill="#FFFFFF">Remediation (daily)</text>
 <rect x="298" y="348" width="313" height="34" rx="9" fill="#C2550A"/>

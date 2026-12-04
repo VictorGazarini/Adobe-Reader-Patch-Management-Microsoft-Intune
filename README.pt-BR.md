@@ -35,7 +35,7 @@ Um ciclo fechado em que cada peça tem um papel e alimenta a seguinte. Quando as
 |---|---|---|
 | Dia 0 | ARM (Adobe) | Começa a atualizar onde alcança a Adobe |
 | Dia 0 | Empacotamento | Cria o patch no Intune; o **piloto** recebe na hora |
-| Dia 7 | Intune | **All Devices** recebe, só onde a versão ainda é antiga. O conteúdo vem da CDN da Microsoft com Delivery Optimization, então chega também às máquinas sem acesso à Adobe |
+| Dia 7 | Intune | O **grupo da frota** recebe, só onde a versão ainda é antiga. O conteúdo vem da CDN da Microsoft com Delivery Optimization, então chega também às máquinas sem acesso à Adobe |
 | Diário | Remediation | Audita cada máquina; só marca não conforme depois que o ARM **e** o Intune tiveram a chance |
 | Semanal | Relatório | Coloca no grupo de exceções quem falhou de verdade, com o código e o motivo |
 | Contínuo | Pacote completo | Atribuído às exceções: remove o que está fora do padrão e reinstala do zero |
@@ -85,7 +85,7 @@ Painel do menu (valores ilustrativos; a interface e a documentação detalhada e
 Latest Adobe version : 26.003.22110 (API OK)
 Intune package       : 26.003.22110 - created 2026-12-01
    Pilot-AdobeReader    required  available: immediately       deadline: immediately
-   All Devices          required  available: 2026-12-08 08:00  deadline: 2026-12-10 08:00
+   Workstations-Country required  available: 2026-12-08 08:00  deadline: 2026-12-10 08:00
 Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred
 ```
 

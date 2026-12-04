@@ -27,6 +27,10 @@
     Export:                 AppInvRawData export, streamed and pre-filtered.
     PerDevice:              detectedApps of each device via $batch (small groups).
   Each source falls back to the next one if it fails or returns incomplete data.
+  Intune devices: DevicesWithInventory export job (one request, no throttling),
+                  falling back to paged managedDevices.
+  Query group:    full read on the first run; afterwards Graph group delta (only
+                  members that joined or left), cached in <project>\reports\cache.
   Every step prints the elapsed time, so the slow phase is visible.
 
   Compatible with Windows PowerShell 5.1.
@@ -62,7 +66,10 @@ param(
     [string]$InventorySource   = "DetectedApps", # "DetectedApps" = only Reader entries and their devices (fastest)
                                                  # "Export" = AppInvRawData report, streamed
                                                  # "PerDevice" = detectedApps of each device via $batch
-    [string]$OutputFolder      = ""        # "" = <project>\reports\<yyyy-MM-dd>
+    [string]$OutputFolder      = "",       # "" = <project>\reports\<yyyy-MM-dd>
+
+    [bool]$UseGroupDelta       = $true,    # $true = after the first run, reads only the members that joined/left the query group
+    [int]$GroupDeltaMaxAgeDays = 7         # full re-read of the query group after this many days (refreshes names)
 )
 
 $ErrorActionPreference = "Stop"
@@ -139,37 +146,50 @@ function Connect-GraphIfNeeded {
     Write-Host "Connected to Graph as $((Get-MgContext).Account)" -ForegroundColor Green
 }
 
-function Invoke-GraphPaged {
-    # Follows @odata.nextLink. When Graph throttles a page (429 / "Too many retries"),
-    # waits and retries THE SAME PAGE, so a large listing does not start over.
-    # Errors that are not transient (e.g. 400 for an unsupported filter) are thrown at once.
+function Invoke-GraphRequestRetry {
+    # One Graph request. When Graph throttles it (429 / "Too many retries") or returns a
+    # transient error, waits and tries again. Other errors (400, 403, 404, 410) are thrown at once.
+    # HashTable output: much faster than PSObject on Windows PowerShell 5.1 for large results.
     param(
         [Parameter(Mandatory)] [string]$Uri,
-        [string]$Activity = "Reading from Graph",
-        [int]$MaxAttempts = 8
+        [string]$Method     = "GET",
+        [string]$Body,
+        [string]$OutputType = "HashTable",
+        [string]$Label      = "request",
+        [int]$MaxAttempts   = 8
+    )
+
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            $p = @{ Method = $Method; Uri = $Uri; OutputType = $OutputType }
+            if ($Body) { $p.Body = $Body; $p.ContentType = "application/json" }
+            return Invoke-MgGraphRequest @p
+        } catch {
+            $msg  = "$($_.Exception.Message)"
+            $code = 0
+            try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+            $transient = ($code -eq 429) -or ($code -ge 500) -or
+                         ($msg -match 'Too many retries|TooManyRequests|429|throttl|timed out|timeout|temporarily|ServiceUnavailable|GatewayTimeout|BadGateway')
+            if (-not $transient -or $attempt -ge $MaxAttempts) { throw }
+            $wait = [Math]::Min(30 * $attempt, 120)
+            Write-Host ("Graph throttled {0} (attempt {1} of {2}). Waiting {3} s and retrying the same request..." -f $Label, $attempt, $MaxAttempts, $wait) -ForegroundColor Yellow
+            Start-Sleep -Seconds $wait
+        }
+    }
+}
+
+function Invoke-GraphPaged {
+    # Follows @odata.nextLink; a throttled page is retried on its own (the listing does not start over).
+    param(
+        [Parameter(Mandatory)] [string]$Uri,
+        [string]$Activity = "Reading from Graph"
     )
 
     $items = [System.Collections.Generic.List[object]]::new()
     $page = 0
     while ($Uri) {
         $page++
-        $r = $null
-        for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-            try {
-                $r = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject
-                break
-            } catch {
-                $msg  = "$($_.Exception.Message)"
-                $code = 0
-                try { $code = [int]$_.Exception.Response.StatusCode } catch { }
-                $transient = ($code -eq 429) -or ($code -ge 500) -or
-                             ($msg -match 'Too many retries|TooManyRequests|429|throttl|timed out|timeout|temporarily|ServiceUnavailable|GatewayTimeout|BadGateway')
-                if (-not $transient -or $attempt -eq $MaxAttempts) { throw }
-                $wait = [Math]::Min(30 * $attempt, 120)
-                Write-Host ("Graph throttled page {0} (attempt {1} of {2}). Waiting {3} s and resuming from the same page..." -f $page, $attempt, $MaxAttempts, $wait) -ForegroundColor Yellow
-                Start-Sleep -Seconds $wait
-            }
-        }
+        $r = Invoke-GraphRequestRetry -Uri $Uri -Label "page $page"
         if ($r.value) { $items.AddRange([object[]]$r.value) }
         Write-Progress -Activity $Activity -Status ("page {0} | {1:N0} item(s)" -f $page, $items.Count)
         $Uri = $r.'@odata.nextLink'
@@ -183,7 +203,8 @@ function Invoke-GraphBatch {
     param(
         [Parameter(Mandatory)] [string[]]$Urls,
         [string]$ApiVersion = "beta",
-        [int]$MaxAttempts = 4
+        [int]$MaxAttempts = 4,
+        [string]$Activity = "Reading detected apps"
     )
 
     $results = @{}
@@ -203,7 +224,7 @@ function Invoke-GraphBatch {
                     ConvertTo-Json -Depth 5
 
             $done = [Math]::Min($p + 20, $ids.Count)
-            Write-Progress -Activity "Reading detected apps" `
+            Write-Progress -Activity $Activity `
                 -Status "$done of $($ids.Count) (attempt $attempt)" `
                 -PercentComplete ([int](($done / $ids.Count) * 100))
 
@@ -221,7 +242,7 @@ function Invoke-GraphBatch {
                 }
             }
         }
-        Write-Progress -Activity "Reading detected apps" -Completed
+        Write-Progress -Activity $Activity -Completed
 
         $pending = $failed
         if ($pending.Count -gt 0 -and $attempt -lt $MaxAttempts) {
@@ -257,24 +278,189 @@ function Get-EntraGroup {
     $g[0]
 }
 
-function Get-GroupDevices {
+function Get-GroupDevicesFull {
     param([Parameter(Mandatory)] [string]$GroupId)
-
     $uri = "https://graph.microsoft.com/v1.0/groups/$GroupId/transitiveMembers/microsoft.graph.device?`$select=id,deviceId,displayName&`$top=999"
     @(Invoke-GraphPaged -Uri $uri -Activity "Query group members")
 }
 
+function Save-GroupCache {
+    param($Members, [string]$CsvPath, [string]$LinkPath, [string]$DeltaLink)
+    $Members | ForEach-Object { [pscustomobject]@{ id = $_.id; deviceId = $_.deviceId; displayName = $_.displayName } } |
+        Export-Csv -Path $CsvPath -NoTypeInformation -Encoding UTF8
+    Set-Content -Path $LinkPath -Value $DeltaLink -Encoding ASCII     # written last: only a complete cache gets a token
+}
+
+function Get-GroupDevices {
+    # Devices of the query group.
+    # First run (or cache older than -GroupDeltaMaxAgeDays): full read of all members.
+    # Next runs: Graph group delta returns only the members that joined or left since the
+    # last run; the member list is kept in <project>\reports\cache. Any problem with the
+    # delta (expired token, nested groups, unresolved device) falls back to the full read.
+    param([Parameter(Mandatory)] [string]$GroupId)
+
+    if (-not $UseGroupDelta) { return Get-GroupDevicesFull -GroupId $GroupId }
+
+    # group delta only tracks DIRECT members: with nested groups, always read everything
+    $nested = Invoke-GraphRequestRetry -Uri "https://graph.microsoft.com/v1.0/groups/$GroupId/members/microsoft.graph.group?`$select=id&`$top=1"
+    if ($nested.value) {
+        Write-Host "The query group contains nested groups: delta disabled, reading all members." -ForegroundColor Yellow
+        return Get-GroupDevicesFull -GroupId $GroupId
+    }
+
+    $dir = Join-Path (Split-Path $PSScriptRoot -Parent) "reports\cache"
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $csvPath  = Join-Path $dir "group_$GroupId.csv"
+    $linkPath = Join-Path $dir "group_$GroupId.delta.txt"
+
+    $cacheOk = (Test-Path $csvPath) -and (Test-Path $linkPath) -and
+               ((Get-Item $linkPath).LastWriteTime -gt (Get-Date).AddDays(-$GroupDeltaMaxAgeDays))
+    if ($cacheOk) {
+        try {
+            $map = @{}
+            foreach ($m in (Import-Csv -Path $csvPath -Encoding UTF8)) { $map[$m.id] = $m }
+
+            $added   = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $removed = 0
+            $newLink = $null
+            $uri = (Get-Content -Path $linkPath -Raw).Trim()
+            while ($uri) {
+                $r = Invoke-GraphRequestRetry -Uri $uri -Label "group delta"
+                foreach ($g in @($r.value)) {
+                    if (-not $g) { continue }
+                    foreach ($m in @($g.'members@delta')) {
+                        if (-not $m) { continue }
+                        if ($m.'@removed') {
+                            if ($map.ContainsKey($m.id)) { $map.Remove($m.id); $removed++ }
+                            [void]$added.Remove($m.id)
+                        } elseif ("$($m.'@odata.type')" -match 'device') {
+                            [void]$added.Add($m.id)
+                        }
+                    }
+                }
+                if ($r.'@odata.deltaLink') { $newLink = $r.'@odata.deltaLink' }
+                $uri = $r.'@odata.nextLink'
+            }
+            if (-not $newLink) { throw "the delta did not return a new token" }
+
+            $toResolve = @($added | Where-Object { -not $map.ContainsKey($_) })
+            if ($toResolve) {
+                $urls = @($toResolve | ForEach-Object { "/devices/$_`?`$select=id,deviceId,displayName" })
+                $resp = Invoke-GraphBatch -Urls $urls -ApiVersion "v1.0" -Activity "New group members"
+                if ($resp.Count -lt $urls.Count) { throw "$($urls.Count - $resp.Count) new member(s) could not be read" }
+                foreach ($b in $resp.Values) {
+                    $map[$b.id] = [pscustomobject]@{ id = $b.id; deviceId = $b.deviceId; displayName = $b.displayName }
+                }
+            }
+
+            Save-GroupCache -Members $map.Values -CsvPath $csvPath -LinkPath $linkPath -DeltaLink $newLink
+            Write-Host ("Group delta: +{0} / -{1} member(s) since the last run (cache from {2:yyyy-MM-dd HH:mm})." -f `
+                $toResolve.Count, $removed, (Get-Item $csvPath).LastWriteTime) -ForegroundColor Green
+            return @($map.Values)
+        } catch {
+            Write-Host "Group delta unavailable ($($_.Exception.Message)). Reading all members." -ForegroundColor Yellow
+        }
+    }
+
+    # Full read. The delta token is taken BEFORE the read, so changes made during the read
+    # are replayed on the next run (adding or removing twice is harmless).
+    $latest = $null
+    try {
+        $uri = "https://graph.microsoft.com/v1.0/groups/delta?`$filter=id eq '$GroupId'&`$select=members&`$deltaToken=latest"
+        for ($i = 0; $uri -and -not $latest -and $i -lt 50; $i++) {
+            $r = Invoke-GraphRequestRetry -Uri $uri -Label "group delta token"
+            $latest = $r.'@odata.deltaLink'
+            $uri = $r.'@odata.nextLink'
+        }
+    } catch {
+        Write-Host "Unable to start the group delta ($($_.Exception.Message)). The next run will read all members again." -ForegroundColor Yellow
+    }
+
+    $members = Get-GroupDevicesFull -GroupId $GroupId
+    if ($latest) {
+        Save-GroupCache -Members $members -CsvPath $csvPath -LinkPath $linkPath -DeltaLink $latest
+        Write-Host "Group cache saved: the next runs read only the changes." -ForegroundColor Green
+    } else {
+        Remove-Item -Path $linkPath -Force -ErrorAction SilentlyContinue
+    }
+    $members
+}
+
+function Add-IntuneDevice {
+    # on duplicates (same Entra device), keep the most recently synced record
+    param($Map, $Device)
+    $current = $Map[$Device.azureADDeviceId]
+    if (-not $current -or [datetime]$Device.lastSyncDateTime -gt [datetime]$current.lastSyncDateTime) {
+        $Map[$Device.azureADDeviceId] = $Device
+    }
+}
+
+function Get-IntuneWindowsDevicesExport {
+    # Intune device list through the DevicesWithInventory export: one job instead of
+    # dozens of pages (which is where Intune throttles on large tenants).
+    $cols = @("DeviceId", "DeviceName", "ReferenceId", "LastContact", "UPN", "OS")
+    try {
+        $zip = Invoke-IntuneExportJob -ReportName "DevicesWithInventory" -Select $cols
+    } catch {
+        Write-Host "Device export with column selection failed ($($_.Exception.Message)). Retrying with all columns..." -ForegroundColor Yellow
+        $zip = Invoke-IntuneExportJob -ReportName "DevicesWithInventory"
+    }
+    try {
+        $rows = @(Read-ExportCsv -ZipPath $zip)
+        if (-not $rows) { throw "the device export is empty" }
+
+        $names = @($rows[0].PSObject.Properties.Name)
+        $pick  = { param([string[]]$c) foreach ($x in $c) { if ($names -contains $x) { return $x } } }
+        $cId   = & $pick 'DeviceId', 'Device ID'
+        $cName = & $pick 'DeviceName', 'Device name', 'ManagedDeviceName'
+        $cAad  = & $pick 'ReferenceId', 'AzureADDeviceId', 'Azure AD Device ID', 'Microsoft Entra Device ID'
+        $cSync = & $pick 'LastContact', 'Last check-in', 'LastSyncDateTime'
+        $cUpn  = & $pick 'UPN', 'PrimaryUserUPN', 'Primary user UPN', 'UserPrincipalName'
+        $cOs   = & $pick 'OS', 'Platform', 'OperatingSystem'
+        if (-not $cId -or -not $cAad -or -not $cSync) {
+            throw "the device export does not have the expected columns (found: $($names -join ', '))"
+        }
+
+        $map = @{}
+        $badDates = 0; $total = 0
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $sty = [Globalization.DateTimeStyles]::AssumeUniversal
+        foreach ($row in $rows) {
+            if ($cOs -and "$($row.$cOs)" -notmatch 'Windows') { continue }
+            $aad = "$($row.$cAad)".Trim().ToLower()
+            if (-not $aad -or $aad -eq '00000000-0000-0000-0000-000000000000') { continue }
+            $total++
+            $t = [datetime]::MinValue
+            if (-not [datetime]::TryParse("$($row.$cSync)", $inv, $sty, [ref]$t)) { $badDates++ }
+            Add-IntuneDevice -Map $map -Device ([pscustomobject]@{
+                id                = "$($row.$cId)".Trim().ToLower()
+                deviceName        = $(if ($cName) { "$($row.$cName)" } else { "" })
+                azureADDeviceId   = $aad
+                userPrincipalName = $(if ($cUpn) { "$($row.$cUpn)" } else { "" })
+                lastSyncDateTime  = $t
+            })
+        }
+        if ($map.Count -eq 0) { throw "no Windows devices in the export" }
+        if ($badDates -gt ($total / 2)) { throw "unreadable last check-in dates in the export ($badDates of $total)" }
+        Write-Host ("Intune Windows devices (export): {0:N0}" -f $map.Count) -ForegroundColor Green
+        $map
+    } finally {
+        Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-IntuneWindowsDevices {
+    try {
+        return Get-IntuneWindowsDevicesExport
+    } catch {
+        Write-Host "Device export unavailable ($($_.Exception.Message)). Using the paged device list." -ForegroundColor Yellow
+    }
     $sel = "id,deviceName,azureADDeviceId,userPrincipalName,lastSyncDateTime,operatingSystem"
     $uri = "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?`$filter=operatingSystem eq 'Windows'&`$select=$sel&`$top=1000"
     $map = @{}
     foreach ($d in (Invoke-GraphPaged -Uri $uri -Activity "Intune Windows devices")) {
         if ($d.azureADDeviceId -and $d.azureADDeviceId -ne '00000000-0000-0000-0000-000000000000') {
-            # on duplicates, keep the most recently synced record
-            $current = $map[$d.azureADDeviceId]
-            if (-not $current -or [datetime]$d.lastSyncDateTime -gt [datetime]$current.lastSyncDateTime) {
-                $map[$d.azureADDeviceId] = $d
-            }
+            Add-IntuneDevice -Map $map -Device $d
         }
     }
     $map
@@ -571,7 +757,8 @@ function Get-AppInventoryDetectedApps {
 
     $reader = @($apps | Where-Object { $_.displayName -match $Filter -and $_.displayName -notmatch $Exclude })
     if (-not $reader) { throw "detectedApps returned no Reader entries." }
-    $expected = [int](($reader | Measure-Object -Property deviceCount -Sum).Sum)
+    $expected = 0
+    foreach ($a in $reader) { if ($a.deviceCount) { $expected += [int]$a.deviceCount } }
     Write-Host "Reader entries in the tenant: $($reader.Count) (devices reported by Intune: $expected)"
 
     $map = @{}

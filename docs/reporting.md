@@ -3,8 +3,8 @@
 [`reporting/Get-AdobeReaderGroupReport.ps1`](../reporting/Get-AdobeReaderGroupReport.ps1) shows, for the devices of an Entra ID group, which ones have Reader, which ones are outdated and which ones are **exceptions** (require manual action). It always produces a report and can optionally update two groups.
 
 1. Validates the Adobe API (`rdc.adobe.io`) and gets the latest version
-2. Reads the devices of the query group (nested groups included)
-3. Matches them with Intune managed devices (`azureADDeviceId`) and reads the app inventory:
+2. Reads the devices of the query group (nested groups included). After the first run, only the members that joined or left are read (see [Group delta](#group-delta))
+3. Matches them with Intune managed devices (`azureADDeviceId`), read through the `DevicesWithInventory` export job (falls back to the paged device list), and reads the app inventory:
    - `DetectedApps` (default): reads only the Reader entries of the tenant "Discovered apps" list and, for each version, the devices that have it. A few dozen requests regardless of group size. Self-check: the devices returned must match the `deviceCount` Intune reports; otherwise it falls back to `Export`.
    - `Export`: Intune `AppInvRawData` report. The zip is read as a stream (no extraction) and only lines containing `Acrobat` are parsed, so millions of unrelated rows are never converted into objects.
    - `PerDevice`: `detectedApps` of each device in batches of 20 via `$batch`. Only for small groups; used automatically if the other sources fail.
@@ -39,6 +39,8 @@ Defaults live in the script's `param()` block: open it in the PowerShell ISE, ad
 -PackagePrefix     "Adobe Acrobat Reader Update"
 -StaleSyncDays     14       # outdated and no sync for longer than this = exception
 -OutputFolder      ""       # "" = <project>\reports\<yyyy-MM-dd>
+-UseGroupDelta     $true    # after the first run, reads only the members that joined/left the query group
+-GroupDeltaMaxAgeDays 7     # full re-read of the query group after this many days
 ```
 
 ```powershell
@@ -64,15 +66,29 @@ Built for query groups with tens of thousands of devices. Every step prints the 
 
 | Phase | Requests for ~55,000 devices |
 |---|---|
-| Group members (`transitiveMembers`, 999 per page) | ~56 |
-| Intune Windows devices (1,000 per page) | ~55 |
+| Group members, first run (`transitiveMembers`, 999 per page) | ~56 |
+| Group members, next runs (group delta) | 1 to a few, plus the new members |
+| Intune Windows devices (`DevicesWithInventory` export) | ~3 to 10 (polling) + 1 download |
 | Inventory (`DetectedApps`) | 1 + one or a few per Reader version |
 | Package status (export job) | ~3 to 10 (polling) + 1 download |
 | Adding 55,000 devices to a group | ~140 `$batch` calls (previously ~2,750) |
 
 After the first run, group updates are deltas: only devices whose state changed are added or removed.
 
+Graph responses are read as hashtables (`-OutputType HashTable`), which is much faster than `PSObject` on Windows PowerShell 5.1. A throttled request (HTTP 429 or "Too many retries") waits and retries the same page instead of restarting the listing.
+
 The script runs on Windows PowerShell 5.1.
+
+### Group delta
+
+The first run reads every member of the query group and saves them to `reports\cache\group_<id>.csv`, together with a Graph delta token (`group_<id>.delta.txt`). The next runs ask Graph only for the members that joined or left since then.
+
+The script reads the whole group again when:
+- the cache is older than `-GroupDeltaMaxAgeDays` (default 7; this also refreshes device names)
+- the token has expired or the delta fails for any reason
+- the query group contains nested groups (the group delta only tracks direct members)
+
+Delete the `reports\cache` folder to force a full read.
 
 ## Device statuses
 
@@ -115,7 +131,7 @@ reports\
 
 - `Microsoft.Graph.Authentication` module
 - Delegated permissions: `DeviceManagementManagedDevices.Read.All`, `DeviceManagementApps.Read.All` (also covers the package status), `Device.Read.All`, `GroupMember.Read.All` (`GroupMember.ReadWrite.All` when `-Simulate $false` and a target group is set)
-- The `Export` mode and the package status export download the report from an Azure blob (`*.blob.core.windows.net`). If the proxy blocks it, the inventory falls back to `PerDevice` and the package status to the paged report.
+- The device list, the `Export` mode and the package status export download the report from an Azure blob (`*.blob.core.windows.net`). If the proxy blocks it, each one falls back to its paged Graph equivalent.
 - Before assigning the All Devices ring, confirm on a workstation that Delivery Optimization is active (`Get-DOConfig` → `DownloadMode: Lan`)
 
 ## Notes

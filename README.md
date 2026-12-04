@@ -49,7 +49,7 @@ A closed loop in which each component has a single responsibility and feeds the 
 - **Aligned grace period:** the Remediation detection fails a device only after the ring deadline, eliminating false *Recurred* states (the remediation triggers the updater, but installation takes minutes).
 - **Idempotent packaging:** scripts can run on a schedule; if the version already exists in Intune, nothing happens.
 - **Automatic supersedence** with a short chain, keeping well within Intune limits.
-- **Graph at scale:** `AppInvRawData` export for tenant-wide inventory in a single request, `$batch` with 20 operations per call, retry queue honoring `Retry-After`, and per-device install status reporting.
+- **Graph at scale:** built for groups of tens of thousands of devices: Reader-only inventory through `detectedApps` (with `AppInvRawData` streaming as fallback), install status through a single export job, group adds of 400 devices per `$batch` call, retry queue honoring `Retry-After`, and per-step timings.
 - **Exception queue with diagnostics:** MSI and Intune error codes translated into actions (`1603`, `1642`, `1618`, `3010`, installed but not detected, stale sync).
 - **Locale-safe:** works around the IntuneWin32App date-parsing failure on non-English Windows.
 - **Safe for public repositories:** group names, IDs and internal paths live in a `settings.local.psd1` file excluded from Git.

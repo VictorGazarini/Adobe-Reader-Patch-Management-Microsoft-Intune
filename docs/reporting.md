@@ -5,14 +5,17 @@
 1. Validates the Adobe API (`rdc.adobe.io`) and gets the latest version
 2. Reads the devices of the query group (nested groups included)
 3. Matches them with Intune managed devices (`azureADDeviceId`) and reads the app inventory:
-   - `Export` (default): Intune `AppInvRawData` report, a single request for the whole tenant. Suited for large tenants.
-   - `PerDevice`: `detectedApps` of each device in batches of 20 via `$batch`. Used automatically if the export fails.
+   - `DetectedApps` (default): reads only the Reader entries of the tenant "Discovered apps" list and, for each version, the devices that have it. A few dozen requests regardless of group size. Self-check: the devices returned must match the `deviceCount` Intune reports; otherwise it falls back to `Export`.
+   - `Export`: Intune `AppInvRawData` report. The zip is read as a stream (no extraction) and only lines containing `Acrobat` are parsed, so millions of unrelated rows are never converted into objects.
+   - `PerDevice`: `detectedApps` of each device in batches of 20 via `$batch`. Only for small groups; used automatically if the other sources fail.
 4. Classifies each device: `UpToDate`, `Outdated`, `NoReader`, `NotInIntune`, `WrongObjectInGroup` or `QueryError`
-5. Reads the **install status of the Win32 patch package** (`getDeviceInstallStatusReport`) and flags an outdated device as an **exception** when:
+5. Reads the **install status of the Win32 patch package** (`DeviceInstallStatusByApp` export job, one request for every device; falls back to the paged `getDeviceInstallStatusReport`) and flags an outdated device as an **exception** when:
    - the package **failed** (with the code and a translated reason: 1603, 1642, 1618, 3010, installed but not detected...), or
    - it has **not synced** for more than `-StaleSyncDays` days (powered off or off-network)
 6. Prints a summary by status, by version and by exception reason, and exports a full CSV to `reports\<yyyy-MM-dd>` inside the project folder
-7. Optionally updates through Graph `$batch` (20 operations per call):
+7. Optionally updates through Graph `$batch`:
+   - adds: `PATCH /groups/{id}` with `members@odata.bind`, 20 devices per request and 20 requests per call (**400 devices per call**). A request rejected because of one item (e.g. already a member) is split and retried device by device
+   - removals: one `DELETE` per device, 20 per call (Graph has no bulk removal)
    - **`-OutdatedGroup`:** every device below the latest version (tracking)
    - **`-ExceptionsGroup`:** exceptions only (action queue)
 
@@ -30,7 +33,7 @@ Defaults live in the script's `param()` block: open it in the PowerShell ISE, ad
 -Simulate          $true    # $true = only shows what would change in the groups
 -RemoveCompliant   $false   # $true = removes devices that no longer qualify from each group
 -ValidateApiOnly   $false   # $true = only tests the Adobe API
--InventorySource   "Export" # "Export" or "PerDevice"
+-InventorySource   "DetectedApps" # "DetectedApps", "Export" or "PerDevice"
 
 -ReadPackageStatus $true    # reads the install status of the Win32 patch package
 -PackagePrefix     "Adobe Acrobat Reader Update"
@@ -47,6 +50,29 @@ Defaults live in the script's `param()` block: open it in the PowerShell ISE, ad
 ```
 
 Target groups must be **assigned**, cloud-only and different from each other. Dynamic or on-premises synced groups are rejected. Removal only considers devices of the query group evaluated in the current run; other group members are never removed.
+
+## Performance at scale
+
+Built for query groups with tens of thousands of devices. Every step prints the elapsed time (`[hh:mm:ss] step`), so the slow phase is visible:
+
+```
+[00:00:02] Reading the devices of the query group...
+[00:00:41] Loading Windows devices from Intune...
+[00:01:30] Reading the Reader inventory (detectedApps)...
+[00:01:52] Reading the patch package install status...
+```
+
+| Phase | Requests for ~55,000 devices |
+|---|---|
+| Group members (`transitiveMembers`, 999 per page) | ~56 |
+| Intune Windows devices (1,000 per page) | ~55 |
+| Inventory (`DetectedApps`) | 1 + one or a few per Reader version |
+| Package status (export job) | ~3 to 10 (polling) + 1 download |
+| Adding 55,000 devices to a group | ~140 `$batch` calls (previously ~2,750) |
+
+After the first run, group updates are deltas: only devices whose state changed are added or removed.
+
+The script runs on Windows PowerShell 5.1.
 
 ## Device statuses
 
@@ -89,7 +115,7 @@ reports\
 
 - `Microsoft.Graph.Authentication` module
 - Delegated permissions: `DeviceManagementManagedDevices.Read.All`, `DeviceManagementApps.Read.All` (also covers the package status), `Device.Read.All`, `GroupMember.Read.All` (`GroupMember.ReadWrite.All` when `-Simulate $false` and a target group is set)
-- The `Export` mode downloads the report from an Azure blob (`*.blob.core.windows.net`). If the proxy blocks it, the script falls back to `PerDevice`.
+- The `Export` mode and the package status export download the report from an Azure blob (`*.blob.core.windows.net`). If the proxy blocks it, the inventory falls back to `PerDevice` and the package status to the paged report.
 - Before assigning the All Devices ring, confirm on a workstation that Delivery Optimization is active (`Get-DOConfig` → `DownloadMode: Lan`)
 
 ## Notes

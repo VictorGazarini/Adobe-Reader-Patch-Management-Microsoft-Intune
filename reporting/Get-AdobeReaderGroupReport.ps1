@@ -15,13 +15,21 @@
      synced for many days.
   6. Prints a summary and exports a CSV.
   7. (Optional) Updates two Entra groups through Graph $batch
-     (20 operations per call, per-item status, honors Retry-After):
+     (adds: 20 devices per request x 20 requests per call = 400 per call;
+      removals: 20 per call; per-item status, honors Retry-After):
        - Outdated: every device below the latest version (tracking)
        - Exceptions: only devices that require manual action
      and, when enabled, removes devices that no longer qualify.
 
-  Inventory: by default uses the Intune AppInvRawData export (a single request
-  for the whole tenant). If the export fails, it falls back to per-device queries.
+  Inventory (built for groups with tens of thousands of devices):
+    DetectedApps (default): only the Reader entries of the tenant "Discovered apps"
+                            list and their devices - a few dozen requests.
+    Export:                 AppInvRawData export, streamed and pre-filtered.
+    PerDevice:              detectedApps of each device via $batch (small groups).
+  Each source falls back to the next one if it fails or returns incomplete data.
+  Every step prints the elapsed time, so the slow phase is visible.
+
+  Compatible with Windows PowerShell 5.1.
 
   Requires the Microsoft.Graph.Authentication module.
   Delegated permissions: DeviceManagementManagedDevices.Read.All,
@@ -50,13 +58,21 @@ param(
     [string]$PackagePrefix     = "Adobe Acrobat Reader Update",   # start of the app name created by the packaging script
     [int]$StaleSyncDays        = 14,       # outdated and no sync for longer than this = exception
 
-    [ValidateSet("Export", "PerDevice")]
-    [string]$InventorySource   = "Export", # "Export" = AppInvRawData report (fast for large tenants)
-                                           # "PerDevice" = detectedApps of each device via $batch
+    [ValidateSet("DetectedApps", "Export", "PerDevice")]
+    [string]$InventorySource   = "DetectedApps", # "DetectedApps" = only Reader entries and their devices (fastest)
+                                                 # "Export" = AppInvRawData report, streamed
+                                                 # "PerDevice" = detectedApps of each device via $batch
     [string]$OutputFolder      = ""        # "" = <project>\reports\<yyyy-MM-dd>
 )
 
 $ErrorActionPreference = "Stop"
+$script:Clock = [System.Diagnostics.Stopwatch]::StartNew()
+
+function Write-Step {
+    # prints the total elapsed time before each step: the gap between two lines is the step duration
+    param([string]$Message)
+    Write-Host ("[{0}] {1}" -f $script:Clock.Elapsed.ToString("hh\:mm\:ss"), $Message) -ForegroundColor DarkCyan
+}
 
 function Get-ScriptConfig {
     $writes = ($OutdatedGroup -or $ExceptionsGroup) -and -not $Simulate
@@ -262,43 +278,52 @@ function Assert-GroupWritable {
 #  BULK - add and remove members
 # =====================================================================
 function Invoke-GroupMembershipBatch {
-    # Adds or removes devices from a group through Graph $batch.
-    # 20 operations per call, individual status per item,
-    # 429 goes back to the queue honoring Retry-After.
+    # Add:    PATCH /groups/{id} with "members@odata.bind" (up to 20 devices per request)
+    #         and 20 requests per $batch = up to 400 devices per HTTP call.
+    #         A request rejected with 400/404 (e.g. one device already a member) is split
+    #         and retried device by device, so one bad item never blocks the other 19.
+    # Remove: Graph has no bulk removal; one DELETE per device, 20 per $batch.
+    # 429 / 409 / 412 / 5xx go back to the queue honoring Retry-After.
     param(
         [Parameter(Mandatory)] [string]$GroupId,
         [Parameter(Mandatory)] [string[]]$ObjectIds,
         [Parameter(Mandatory)] [ValidateSet("Add", "Remove")] [string]$Operation,
-        [int]$MaxRounds = 6
+        [int]$MaxRounds = 8
     )
 
-    $ok = 0
+    $ok     = 0
     $errors = [System.Collections.Generic.List[string]]::new()
-    $queue = @($ObjectIds)
-    $total = $queue.Count
+    $total  = $ObjectIds.Count
+    $size   = if ($Operation -eq "Add") { 20 } else { 1 }
+
+    # each queue item is a chunk (string[]) handled by ONE request inside the $batch
+    $queue = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $total; $i += $size) {
+        $queue.Add([string[]]$ObjectIds[$i..([Math]::Min($i + $size - 1, $total - 1))])
+    }
 
     for ($round = 1; $round -le $MaxRounds -and $queue.Count -gt 0; $round++) {
-        $retry = [System.Collections.Generic.List[string]]::new()
-        $wait = 0
+        $retry = [System.Collections.Generic.List[object]]::new()
+        $wait  = 0
 
         for ($i = 0; $i -lt $queue.Count; $i += 20) {
-            $chunk = @($queue[$i..([Math]::Min($i + 19, $queue.Count - 1))])
-            $done = [Math]::Min($i + 20, $queue.Count)
+            $last = [Math]::Min($i + 19, $queue.Count - 1)
             Write-Progress -Activity "$Operation in target group" `
-                -Status "$done of $($queue.Count) (round $round) | ok: $ok" `
-                -PercentComplete ([int](($done / $queue.Count) * 100))
+                -Status ("requests {0} of {1} (round {2}) | devices ok: {3} of {4}" -f ($last + 1), $queue.Count, $round, $ok, $total) `
+                -PercentComplete ([int]((($last + 1) / $queue.Count) * 100))
 
-            $reqs = for ($k = 0; $k -lt $chunk.Count; $k++) {
+            $reqs = for ($k = $i; $k -le $last; $k++) {
+                $chunk = $queue[$k]
                 if ($Operation -eq "Add") {
                     @{
                         id      = "$k"
-                        method  = "POST"
-                        url     = "/groups/$GroupId/members/`$ref"
+                        method  = "PATCH"
+                        url     = "/groups/$GroupId"
                         headers = @{ "Content-Type" = "application/json" }
-                        body    = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$($chunk[$k])" }
+                        body    = @{ "members@odata.bind" = @($chunk | ForEach-Object { "https://graph.microsoft.com/v1.0/directoryObjects/$_" }) }
                     }
                 } else {
-                    @{ id = "$k"; method = "DELETE"; url = "/groups/$GroupId/members/$($chunk[$k])/`$ref" }
+                    @{ id = "$k"; method = "DELETE"; url = "/groups/$GroupId/members/$($chunk[0])/`$ref" }
                 }
             }
             $body = @{ requests = @($reqs) } | ConvertTo-Json -Depth 6
@@ -307,49 +332,50 @@ function Invoke-GroupMembershipBatch {
                 $r = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/v1.0/`$batch" `
                      -Body $body -ContentType "application/json" -OutputType PSObject
             } catch {
-                # the whole $batch call failed (network / 429 on the envelope): chunk goes back to the queue
-                $chunk | ForEach-Object { $retry.Add($_) }
+                # the whole $batch call failed (network / 429 on the envelope): all its chunks go back to the queue
+                for ($k = $i; $k -le $last; $k++) { $retry.Add($queue[$k]) }
                 $wait = [Math]::Max($wait, 15)
                 continue
             }
 
             foreach ($resp in $r.responses) {
-                $id  = $chunk[[int]$resp.id]
-                $msg = "$($resp.body.error.message)"
-                switch ($resp.status) {
-                    { $_ -in 200, 204 } { $ok++; break }
-                    429 {
-                        $retry.Add($id)
-                        $ra = 0; [int]::TryParse("$($resp.headers.'Retry-After')", [ref]$ra) | Out-Null
-                        $wait = [Math]::Max($wait, [Math]::Max($ra, 5))
-                        break
-                    }
-                    { $_ -ge 500 } { $retry.Add($id); $wait = [Math]::Max($wait, 10); break }
-                    400 {
-                        # already a member counts as success
-                        if ($Operation -eq "Add" -and $msg -match 'already exist') { $ok++ }
-                        else { $errors.Add("$id : HTTP 400 $msg") }
-                        break
-                    }
-                    404 {
-                        # on removal, "not a member" counts as success
-                        if ($Operation -eq "Remove") { $ok++ } else { $errors.Add("$id : HTTP 404 (object does not exist) $msg") }
-                        break
-                    }
-                    default { $errors.Add("$id : HTTP $($resp.status) $msg") }
+                $chunk  = [string[]]$queue[[int]$resp.id]
+                $msg    = "$($resp.body.error.message)"
+                $status = [int]$resp.status
+
+                if ($status -in 200, 204) { $ok += $chunk.Count; continue }
+
+                if ($status -eq 429 -or $status -eq 409 -or $status -eq 412 -or $status -ge 500) {
+                    $retry.Add($chunk)
+                    $ra = 0; [int]::TryParse("$($resp.headers.'Retry-After')", [ref]$ra) | Out-Null
+                    $wait = [Math]::Max($wait, [Math]::Max($ra, 5))
+                    continue
                 }
+
+                if ($chunk.Count -gt 1) {
+                    # one item spoiled the whole request: retry each device on its own
+                    foreach ($id in $chunk) { $retry.Add([string[]]@($id)) }
+                    continue
+                }
+
+                $id = $chunk[0]
+                if ($status -eq 400 -and $Operation -eq "Add" -and $msg -match 'already exist') { $ok++ }       # already a member
+                elseif ($status -eq 404 -and $Operation -eq "Remove") { $ok++ }                                    # not a member
+                elseif ($status -eq 404) { $errors.Add("$id : HTTP 404 (object does not exist) $msg") }
+                else { $errors.Add("$id : HTTP $status $msg") }
             }
         }
 
-        $queue = @($retry)
+        $queue = $retry
         if ($queue.Count -gt 0 -and $round -lt $MaxRounds) {
-            Write-Host "$($queue.Count) item(s) throttled or with transient errors. Next round in $wait s..." -ForegroundColor Yellow
-            Start-Sleep -Seconds $wait
+            $pendingIds = 0; foreach ($c in $queue) { $pendingIds += $c.Count }
+            Write-Host "$pendingIds device(s) pending (throttled, transient error or split for retry). Next round in $wait s..." -ForegroundColor Yellow
+            if ($wait -gt 0) { Start-Sleep -Seconds $wait }
         }
     }
     Write-Progress -Activity "$Operation in target group" -Completed
 
-    foreach ($id in $queue) { $errors.Add("$id : not completed after $MaxRounds rounds") }
+    foreach ($c in $queue) { foreach ($id in $c) { $errors.Add("$id : not completed after $MaxRounds rounds") } }
     [pscustomobject]@{ Total = $total; Succeeded = $ok; Errors = $errors }
 }
 
@@ -407,62 +433,162 @@ function Sync-TargetGroup {
 }
 
 # =====================================================================
-#  INVENTORY THROUGH EXPORT (AppInvRawData)
+#  INTUNE EXPORT JOBS (shared by inventory and package status)
 # =====================================================================
-function Get-AppInventoryExport {
-    # Generates the tenant-wide "Discovered apps" report in a single request,
-    # downloads the CSV and returns a hashtable IntuneDeviceId -> matching apps.
+function Invoke-IntuneExportJob {
+    # Creates an Intune report export job, waits for it and downloads the zip.
+    # Returns the path of the downloaded zip (the caller deletes it).
     param(
-        [Parameter(Mandatory)] [string]$Filter,
-        [Parameter(Mandatory)] [string]$Exclude,
-        [int]$TimeoutMin = 20
+        [Parameter(Mandatory)] [string]$ReportName,
+        [string[]]$Select,
+        [string]$Filter,
+        [int]$TimeoutMin = 30
     )
 
-    $body = @{
-        reportName = "AppInvRawData"
-        format     = "csv"
-        select     = @("DeviceId", "DeviceName", "ApplicationName", "ApplicationVersion", "Platform")
-    } | ConvertTo-Json
+    $req = @{ reportName = $ReportName; format = "csv" }
+    if ($Select) { $req.select = $Select }
+    if ($Filter) { $req.filter = $Filter }
 
-    Write-Host "Requesting the AppInvRawData export from Intune..."
     $job = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs" `
-           -Body $body -ContentType "application/json" -OutputType PSObject
+           -Body ($req | ConvertTo-Json) -ContentType "application/json" -OutputType PSObject
 
     $limit = (Get-Date).AddMinutes($TimeoutMin)
+    $delay = 3
     do {
-        Start-Sleep -Seconds 5
+        Start-Sleep -Seconds $delay
+        $delay = [Math]::Min($delay + 2, 15)
         $job = Invoke-MgGraphRequest -Method GET -OutputType PSObject `
                -Uri "https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs('$($job.id)')"
-        Write-Progress -Activity "AppInvRawData export" -Status "Status: $($job.status)"
-        if ($job.status -eq 'failed') { throw "The Intune export returned 'failed'." }
-        if ((Get-Date) -gt $limit)    { throw "The export did not finish within $TimeoutMin minutes." }
+        Write-Progress -Activity "$ReportName export" -Status "Status: $($job.status)"
+        if ($job.status -eq 'failed') { throw "The Intune export '$ReportName' returned 'failed'." }
+        if ((Get-Date) -gt $limit)    { throw "The export '$ReportName' did not finish within $TimeoutMin minutes." }
     } while ($job.status -ne 'completed')
-    Write-Progress -Activity "AppInvRawData export" -Completed
+    Write-Progress -Activity "$ReportName export" -Completed
 
-    $tmp = Join-Path $env:TEMP ("AppInv_" + [guid]::NewGuid())
-    New-Item -ItemType Directory -Path $tmp | Out-Null
+    # WebClient: no progress bar overhead (Invoke-WebRequest is very slow on PowerShell 5.1)
+    $zip = Join-Path $env:TEMP ("{0}_{1}.zip" -f $ReportName, [guid]::NewGuid())
+    $wc = New-Object System.Net.WebClient
+    if ($wc.Proxy) { $wc.Proxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials }
+    try { $wc.DownloadFile($job.url, $zip) } finally { $wc.Dispose() }
+    Write-Host ("Export '{0}' downloaded ({1:N1} MB compressed)." -f $ReportName, ((Get-Item $zip).Length / 1MB))
+    $zip
+}
+
+function Read-ExportCsv {
+    # Streams the CSV inside the export zip without extracting it to disk.
+    # -Contains: keeps only the lines that contain one of these strings (case-insensitive)
+    # BEFORE parsing, so millions of unrelated rows are never converted into objects.
+    param([Parameter(Mandatory)] [string]$ZipPath, [string[]]$Contains)
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     try {
-        $zip = Join-Path $tmp "export.zip"
-        Write-Host "Downloading the export..."
-        Invoke-WebRequest -Uri $job.url -OutFile $zip -UseBasicParsing
-        Expand-Archive -Path $zip -DestinationPath $tmp -Force
-        $csv = Get-ChildItem -Path $tmp -Filter *.csv | Select-Object -First 1
-        if (-not $csv) { throw "The export did not contain a CSV file." }
+        $entry = $zip.Entries | Where-Object { $_.Name -like '*.csv' } | Select-Object -First 1
+        if (-not $entry) { throw "The export did not contain a CSV file." }
 
-        Write-Host "Reading inventory ($([Math]::Round($csv.Length / 1MB, 1)) MB)..."
-        $map = @{}
-        # streaming: keeps only the Reader rows
-        Import-Csv -Path $csv.FullName -Encoding UTF8 |
-            Where-Object { $_.ApplicationName -match $Filter -and $_.ApplicationName -notmatch $Exclude } |
-            ForEach-Object {
-                $id = $_.DeviceId
-                if (-not $map.ContainsKey($id)) { $map[$id] = [System.Collections.Generic.List[object]]::new() }
-                $map[$id].Add([pscustomobject]@{ displayName = $_.ApplicationName; version = $_.ApplicationVersion })
+        $kept  = [System.Collections.Generic.List[string]]::new()
+        $total = 0
+        $reader = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8, $true)
+        try {
+            $header = $reader.ReadLine()
+            if (-not $header) { return @() }
+            $columns = @($header.Split(',') | ForEach-Object { $_.Trim().Trim('"') })
+
+            while ($null -ne ($line = $reader.ReadLine())) {
+                $total++
+                if ($Contains) {
+                    $hit = $false
+                    foreach ($c in $Contains) {
+                        if ($line.IndexOf($c, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $hit = $true; break }
+                    }
+                    if (-not $hit) { continue }
+                }
+                $kept.Add($line)
             }
+        } finally { $reader.Dispose() }
+
+        Write-Host ("CSV lines read: {0:N0} | kept for parsing: {1:N0}" -f $total, $kept.Count)
+        if ($kept.Count -eq 0) { return @() }
+        $kept | ConvertFrom-Csv -Header $columns
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+# =====================================================================
+#  INVENTORY
+# =====================================================================
+function Add-InventoryEntry {
+    param($Map, [string]$DeviceId, [string]$Name, [string]$Version)
+    if (-not $DeviceId) { return }
+    if (-not $Map.ContainsKey($DeviceId)) { $Map[$DeviceId] = [System.Collections.Generic.List[object]]::new() }
+    $Map[$DeviceId].Add([pscustomobject]@{ displayName = $Name; version = $Version })
+}
+
+function Get-AppInventoryDetectedApps {
+    # Asks Intune only for the Reader entries of the tenant-wide "Discovered apps" list
+    # and, for each Reader version, which devices have it. A few dozen requests instead of
+    # downloading the inventory of every app on every device.
+    # Self-check: the devices returned must match the deviceCount Intune reports for each
+    # entry; if they do not, it throws and the caller falls back to the export.
+    param([Parameter(Mandatory)] [string]$Filter, [Parameter(Mandatory)] [string]$Exclude)
+
+    $base = "https://graph.microsoft.com/beta/deviceManagement/detectedApps"
+    $sel  = "id,displayName,version,deviceCount"
+    $apps = $null; $lastError = $null
+    foreach ($u in @("$base`?`$filter=startswith(displayName,'Adobe Acrobat')&`$select=$sel&`$top=999",
+                     "$base`?`$filter=startswith(displayName,'Adobe Acrobat')&`$select=$sel")) {
+        try { $apps = @(Invoke-GraphPaged -Uri $u); break } catch { $lastError = $_.Exception.Message }
+    }
+    if ($null -eq $apps) { throw "detectedApps did not accept the name filter ($lastError)" }
+
+    $reader = @($apps | Where-Object { $_.displayName -match $Filter -and $_.displayName -notmatch $Exclude })
+    if (-not $reader) { throw "detectedApps returned no Reader entries." }
+    $expected = [int](($reader | Measure-Object -Property deviceCount -Sum).Sum)
+    Write-Host "Reader entries in the tenant: $($reader.Count) (devices reported by Intune: $expected)"
+
+    $map = @{}
+    $fetched = 0
+    for ($n = 0; $n -lt $reader.Count; $n++) {
+        $a = $reader[$n]
+        Write-Progress -Activity "Reader devices per version" -Status "$($a.displayName) $($a.version) ($($n + 1) of $($reader.Count))" `
+            -PercentComplete ([int](($n + 1) / $reader.Count * 100))
+        $devs = $null
+        foreach ($u in @("$base/$($a.id)/managedDevices?`$select=id&`$top=999", "$base/$($a.id)/managedDevices?`$select=id")) {
+            try { $devs = @(Invoke-GraphPaged -Uri $u); break } catch { $lastError = $_.Exception.Message }
+        }
+        if ($null -eq $devs) { throw "Unable to list the devices of '$($a.displayName) $($a.version)' ($lastError)" }
+        foreach ($d in $devs) { Add-InventoryEntry -Map $map -DeviceId $d.id -Name $a.displayName -Version $a.version }
+        $fetched += $devs.Count
+    }
+    Write-Progress -Activity "Reader devices per version" -Completed
+
+    if ($expected -gt 0 -and $fetched -lt [Math]::Floor($expected * 0.95)) {
+        throw "detectedApps returned $fetched device links but Intune reports $expected (incomplete paging)."
+    }
+    Write-Host "Devices with Reader in the tenant inventory: $($map.Count)" -ForegroundColor Green
+    $map
+}
+
+function Get-AppInventoryExport {
+    # Tenant-wide "Discovered apps" raw report (AppInvRawData) in a single export job.
+    # Returns a hashtable IntuneDeviceId -> matching apps.
+    param([Parameter(Mandatory)] [string]$Filter, [Parameter(Mandatory)] [string]$Exclude)
+
+    Write-Host "Requesting the AppInvRawData export from Intune..."
+    $zip = Invoke-IntuneExportJob -ReportName "AppInvRawData" `
+           -Select @("DeviceId", "DeviceName", "ApplicationName", "ApplicationVersion", "Platform")
+    try {
+        $map = @{}
+        # every Reader name contains "Acrobat": only those lines are parsed
+        foreach ($row in (Read-ExportCsv -ZipPath $zip -Contains @("Acrobat"))) {
+            if ($row.ApplicationName -notmatch $Filter -or $row.ApplicationName -match $Exclude) { continue }
+            Add-InventoryEntry -Map $map -DeviceId $row.DeviceId -Name $row.ApplicationName -Version $row.ApplicationVersion
+        }
         Write-Host "Devices with Reader in the tenant inventory: $($map.Count)" -ForegroundColor Green
         $map
     } finally {
-        Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -487,10 +613,51 @@ function Get-PatchApp {
     $apps | Sort-Object { try { [version]$_.displayVersion } catch { [version]'0.0' } } -Descending | Select-Object -First 1
 }
 
+function New-InstallStatus {
+    param([string]$State, [string]$StateText, [string]$Hex, $Code)
+    $Hex = "$Hex".Trim()
+    if ($Hex -and $Hex -notmatch '^0x') { $Hex = "0x$Hex" }
+    if (-not $Hex -and "$Code" -and "$Code" -ne '0') {
+        try { $Hex = '0x{0:X8}' -f ([int64]"$Code" -band [int64]4294967295) } catch { }   # handles negative or positive codes
+    }
+    if ($Hex -eq '0x00000000') { $Hex = '' }
+    # localized state text: matches English and Portuguese tenants
+    [pscustomobject]@{ State = $State; Failed = ("$State $StateText" -match 'fail|falh|erro|error'); Hex = $Hex; Reason = Get-ErrorReason -Hex $Hex }
+}
+
 function Get-PatchInstallStatus {
     # Per-device install status of the app (same data as the "Device install status" blade).
     # Returns a hashtable IntuneDeviceId -> @{ State; Failed; Hex; Reason }
+    # 1st choice: DeviceInstallStatusByApp export (one job for every device).
+    # Fallback:   paged getDeviceInstallStatusReport (50 rows per call - slow on large groups).
     param([Parameter(Mandatory)] [string]$AppId)
+
+    $stateCols = @('AppInstallState_loc', 'InstallState_loc', 'AppInstallState', 'InstallState')
+
+    try {
+        $zip = Invoke-IntuneExportJob -ReportName "DeviceInstallStatusByApp" -Filter "(ApplicationId eq '$AppId')"
+        try {
+            $rows = @(Read-ExportCsv -ZipPath $zip)
+            $map = @{}
+            if ($rows.Count -gt 0) {
+                $present = @($rows[0].PSObject.Properties.Name)
+                $cols = @($stateCols | Where-Object { $present -contains $_ })
+                foreach ($row in $rows) {
+                    $id = "$($row.DeviceId)".ToLower()
+                    if (-not $id) { continue }
+                    $state = ''; $all = ''
+                    foreach ($c in $cols) { $v = "$($row.$c)"; if ($v) { if (-not $state) { $state = $v }; $all += " $v" } }
+                    $map[$id] = New-InstallStatus -State $state -StateText $all -Hex $row.HexErrorCode -Code $row.ErrorCode
+                }
+            }
+            Write-Host "Package status read for $($map.Count) device(s) (export)." -ForegroundColor Green
+            return $map
+        } finally {
+            Remove-Item -Path $zip -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Write-Host "Install status export unavailable ($($_.Exception.Message)). Using the paged report." -ForegroundColor Yellow
+    }
 
     $map  = @{}
     $skip = 0
@@ -509,19 +676,13 @@ function Get-PatchInstallStatus {
 
             foreach ($row in $r.Values) {
                 $id    = "$(& $get $row 'DeviceId')".ToLower()
-                $state = "$(& $get $row 'AppInstallState_loc','InstallState_loc','InstallState','AppInstallState')"
-                $hex   = "$(& $get $row 'HexErrorCode')"
-                if (-not $hex) {
-                    $code = & $get $row 'ErrorCode'
-                    if ($code) { $hex = '0x{0:X8}' -f ([int64]$code -band [int64]4294967295) }   # handles negative or positive codes
-                }
-                if ($hex -eq '0x00000000') { $hex = '' }
-                # localized state text: matches English and Portuguese tenants
-                $failed = $state -match 'fail|falh|erro|error'
-                $map[$id] = [pscustomobject]@{ State = $state; Failed = $failed; Hex = $hex; Reason = Get-ErrorReason -Hex $hex }
+                $state = "$(& $get $row $stateCols)"
+                $map[$id] = New-InstallStatus -State $state -Hex "$(& $get $row 'HexErrorCode')" -Code (& $get $row 'ErrorCode')
             }
             $skip += @($r.Values).Count
+            Write-Progress -Activity "Package install status" -Status "$skip of $($r.TotalRowCount)"
         } while (@($r.Values).Count -gt 0 -and $skip -lt [int]$r.TotalRowCount)
+        Write-Progress -Activity "Package install status" -Completed
     } finally {
         Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
     }
@@ -598,6 +759,7 @@ try {
     }
     Write-Host "Group: $($g.displayName)" -ForegroundColor Cyan
 
+    Write-Step "Reading the devices of the query group..."
     $members = Get-GroupDevices -GroupId $g.id
     Write-Host "Devices in the group: $($members.Count)"
     if ($members.Count -eq 0) {
@@ -605,7 +767,7 @@ try {
         return
     }
 
-    Write-Host "Loading Windows devices from Intune..."
+    Write-Step "Loading Windows devices from Intune..."
     $intune = Get-IntuneWindowsDevices
 
     # Name index of Intune devices: detects groups holding a stale Entra object
@@ -625,7 +787,16 @@ try {
 
     # ---- App inventory ----
     $appsByDevice = $null
-    if ($InventorySource -eq "Export") {
+    if ($InventorySource -eq "DetectedApps") {
+        Write-Step "Reading the Reader inventory (detectedApps)..."
+        try {
+            $appsByDevice = Get-AppInventoryDetectedApps -Filter $cfg.AppFilter -Exclude $cfg.AppExclude
+        } catch {
+            Write-Host "detectedApps failed ($($_.Exception.Message)). Falling back to the export." -ForegroundColor Yellow
+        }
+    }
+    if (-not $appsByDevice -and $InventorySource -ne "PerDevice") {
+        Write-Step "Reading the Reader inventory (AppInvRawData export)..."
         try {
             $appsByDevice = Get-AppInventoryExport -Filter $cfg.AppFilter -Exclude $cfg.AppExclude
         } catch {
@@ -634,6 +805,7 @@ try {
     }
     $responses = @{}
     if (-not $appsByDevice) {
+        Write-Step "Reading detected apps device by device ($($inIntune.Count) devices)..."
         $urls = @($inIntune | ForEach-Object { "/deviceManagement/managedDevices/$($_.Intune.id)?`$expand=detectedApps" })
         if ($urls) { $responses = Invoke-GraphBatch -Urls $urls }
     }
@@ -642,6 +814,7 @@ try {
     $packageStatus = @{}
     $package = $null
     if ($ReadPackageStatus) {
+        Write-Step "Reading the patch package install status..."
         try {
             $package = Get-PatchApp -Prefix $PackagePrefix -Latest $latest
             if ($package) {
@@ -655,6 +828,7 @@ try {
         }
     }
     $syncLimit = (Get-Date).AddDays(-$StaleSyncDays)
+    Write-Step "Classifying $($pairs.Count) devices..."
 
     $report = foreach ($p in $pairs) {
         $row = [ordered]@{
@@ -732,6 +906,7 @@ try {
     }
 
     # ---- Summary ----
+    Write-Step "Classification done."
     Write-Host "`n===== SUMMARY - $($g.displayName) =====" -ForegroundColor Cyan
     Write-Host "Latest Adobe version: $($latest.Text)"
     $report | Group-Object Status | Sort-Object Count -Descending |
@@ -768,17 +943,20 @@ try {
 
     # ---- Update target groups ----
     if ($outdatedTarget) {
+        Write-Step "Updating the outdated group..."
         # outdated: devices below the latest version join; devices that updated leave
         Sync-TargetGroup -Group $outdatedTarget -Label "OUTDATED" `
             -Include $outdated `
             -Exclude @($report | Where-Object Status -eq 'UpToDate')
     }
     if ($exceptionsTarget) {
+        Write-Step "Updating the exceptions group..."
         # exceptions: devices that need action join; devices evaluated and no longer exceptions leave
         Sync-TargetGroup -Group $exceptionsTarget -Label "EXCEPTIONS" `
             -Include $exceptions `
             -Exclude @($report | Where-Object { $_.Exception -eq 'No' -and $_.Status -in 'UpToDate', 'Outdated' })
     }
+    Write-Step "Finished."
 }
 catch {
     Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red

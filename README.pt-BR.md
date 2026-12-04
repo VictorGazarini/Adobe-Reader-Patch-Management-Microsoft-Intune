@@ -49,7 +49,7 @@ Um ciclo fechado em que cada peça tem um papel e alimenta a seguinte. Quando as
 - **Carência alinhada:** a detecção da Remediation só reprova depois do prazo dos anéis, o que elimina o falso *Recurred* (a remediação dispara o update, mas a instalação leva minutos).
 - **Idempotente:** os scripts de empacotamento podem rodar agendados; se a versão já existe no Intune, não fazem nada.
 - **Supersedence automática** com cadeia curta, para não estourar o limite do Intune.
-- **Graph em escala:** export `AppInvRawData` para inventário do tenant inteiro numa requisição, `$batch` de 20 operações com fila e respeito ao `Retry-After`, e leitura do status de instalação por dispositivo.
+- **Graph em escala:** feito para grupos com dezenas de milhares de dispositivos: inventário só do Reader via `detectedApps` (com streaming do `AppInvRawData` como fallback), status de instalação num único export job, inclusão de 400 dispositivos por chamada `$batch`, fila com respeito ao `Retry-After` e tempo de cada etapa.
 - **Fila de exceções com diagnóstico:** códigos MSI traduzidos em ação (`1603`, `1642`, `1618`, `3010`, instalado mas não detectado, sem sync).
 - **Robusto em pt-BR:** contorna o erro de parse de data do módulo IntuneWin32App em Windows não inglês.
 - **Seguro para repositório público:** grupos, IDs e caminhos internos ficam num `settings.local.psd1` fora do Git.

@@ -42,7 +42,7 @@
         ExceptionsGroup = ''        # receives exceptions only ('' = not updated)
         RemoveCompliant = $false    # removes devices that no longer qualify from each group
         StaleSyncDays   = 14        # outdated and no sync for longer than this = exception
-        InventorySource = 'Export'  # Export | PerDevice
+        InventorySource = 'DetectedApps'  # DetectedApps (fastest) | Export | PerDevice
         OutputFolder    = ''        # '' = <project>\reports\<yyyy-MM-dd>
     }
 

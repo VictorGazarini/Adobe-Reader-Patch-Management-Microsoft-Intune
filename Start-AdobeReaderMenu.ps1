@@ -326,7 +326,21 @@ function Invoke-Report {
 
     $r = $Cfg.Report
     $group = $r.QueryGroup
-    $typed = Read-Host ("Group to analyze [{0}]" -f $(if ($group) { $group } else { "required" }))
+
+    # show the configured groups with their names (the ID alone is hard to recognize)
+    $show = {
+        param([string]$Value)
+        if (-not $Value) { return "(not set)" }
+        if ($Value -notmatch '^[0-9a-fA-F-]{36}$') { return $Value }
+        $name = Get-GroupName -Id $Value
+        if ($name -and $name -ne $Value) { "$name ($Value)" } else { $Value }
+    }
+    try { Connect-GraphRead } catch { }
+    Write-Host ""
+    Write-Host ("Query group (default): {0}" -f (& $show $group)) -ForegroundColor Cyan
+    Write-Host ("Outdated group:        {0}" -f (& $show $r.OutdatedGroup)) -ForegroundColor Cyan
+    Write-Host ("Exceptions group:      {0}" -f (& $show $r.ExceptionsGroup)) -ForegroundColor Cyan
+    $typed = Read-Host "Group to analyze (Enter = default, or type a name / ObjectId)"
     if ($typed) { $group = $typed }
     if (-not $group) { Write-Host "No group provided." -ForegroundColor Red; return }
 

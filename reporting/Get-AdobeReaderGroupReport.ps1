@@ -140,14 +140,41 @@ function Connect-GraphIfNeeded {
 }
 
 function Invoke-GraphPaged {
-    param([Parameter(Mandatory)] [string]$Uri)
+    # Follows @odata.nextLink. When Graph throttles a page (429 / "Too many retries"),
+    # waits and retries THE SAME PAGE, so a large listing does not start over.
+    # Errors that are not transient (e.g. 400 for an unsupported filter) are thrown at once.
+    param(
+        [Parameter(Mandatory)] [string]$Uri,
+        [string]$Activity = "Reading from Graph",
+        [int]$MaxAttempts = 8
+    )
 
     $items = [System.Collections.Generic.List[object]]::new()
+    $page = 0
     while ($Uri) {
-        $r = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject
+        $page++
+        $r = $null
+        for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+            try {
+                $r = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject
+                break
+            } catch {
+                $msg  = "$($_.Exception.Message)"
+                $code = 0
+                try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+                $transient = ($code -eq 429) -or ($code -ge 500) -or
+                             ($msg -match 'Too many retries|TooManyRequests|429|throttl|timed out|timeout|temporarily|ServiceUnavailable|GatewayTimeout|BadGateway')
+                if (-not $transient -or $attempt -eq $MaxAttempts) { throw }
+                $wait = [Math]::Min(30 * $attempt, 120)
+                Write-Host ("Graph throttled page {0} (attempt {1} of {2}). Waiting {3} s and resuming from the same page..." -f $page, $attempt, $MaxAttempts, $wait) -ForegroundColor Yellow
+                Start-Sleep -Seconds $wait
+            }
+        }
         if ($r.value) { $items.AddRange([object[]]$r.value) }
+        Write-Progress -Activity $Activity -Status ("page {0} | {1:N0} item(s)" -f $page, $items.Count)
         $Uri = $r.'@odata.nextLink'
     }
+    Write-Progress -Activity $Activity -Completed
     $items
 }
 
@@ -234,14 +261,14 @@ function Get-GroupDevices {
     param([Parameter(Mandatory)] [string]$GroupId)
 
     $uri = "https://graph.microsoft.com/v1.0/groups/$GroupId/transitiveMembers/microsoft.graph.device?`$select=id,deviceId,displayName&`$top=999"
-    @(Invoke-GraphPaged -Uri $uri)
+    @(Invoke-GraphPaged -Uri $uri -Activity "Query group members")
 }
 
 function Get-IntuneWindowsDevices {
     $sel = "id,deviceName,azureADDeviceId,userPrincipalName,lastSyncDateTime,operatingSystem"
     $uri = "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?`$filter=operatingSystem eq 'Windows'&`$select=$sel&`$top=1000"
     $map = @{}
-    foreach ($d in (Invoke-GraphPaged -Uri $uri)) {
+    foreach ($d in (Invoke-GraphPaged -Uri $uri -Activity "Intune Windows devices")) {
         if ($d.azureADDeviceId -and $d.azureADDeviceId -ne '00000000-0000-0000-0000-000000000000') {
             # on duplicates, keep the most recently synced record
             $current = $map[$d.azureADDeviceId]
@@ -742,12 +769,12 @@ try {
     if ($OutdatedGroup) {
         $outdatedTarget = Get-EntraGroup -Group $OutdatedGroup
         Assert-GroupWritable -Group $outdatedTarget
-        Write-Host "Outdated group: $($outdatedTarget.displayName)" -ForegroundColor Cyan
+        Write-Host "Outdated group:   $($outdatedTarget.displayName) ($($outdatedTarget.id))" -ForegroundColor Cyan
     }
     if ($ExceptionsGroup) {
         $exceptionsTarget = Get-EntraGroup -Group $ExceptionsGroup
         Assert-GroupWritable -Group $exceptionsTarget
-        Write-Host "Exceptions group: $($exceptionsTarget.displayName)" -ForegroundColor Cyan
+        Write-Host "Exceptions group: $($exceptionsTarget.displayName) ($($exceptionsTarget.id))" -ForegroundColor Cyan
     }
     if ($outdatedTarget -and $exceptionsTarget -and $outdatedTarget.id -eq $exceptionsTarget.id) {
         throw "The outdated and exceptions groups must be different."
@@ -757,7 +784,7 @@ try {
     if (($outdatedTarget -and $outdatedTarget.id -eq $g.id) -or ($exceptionsTarget -and $exceptionsTarget.id -eq $g.id)) {
         throw "Target groups cannot be the query group."
     }
-    Write-Host "Group: $($g.displayName)" -ForegroundColor Cyan
+    Write-Host "Query group:      $($g.displayName) ($($g.id))" -ForegroundColor Cyan
 
     Write-Step "Reading the devices of the query group..."
     $members = Get-GroupDevices -GroupId $g.id

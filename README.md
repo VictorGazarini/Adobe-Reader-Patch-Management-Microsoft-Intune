@@ -106,6 +106,7 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred
 
 ## Known limitations and roadmap
 
+- The `rdc.adobe.io` API usually lags days behind a release. In `Auto` mode the admin scripts also read the release notes page and use its version once the MSP is on Adobe's server; any version can be forced with `-Version` (see [Adobe version](docs/menu-and-configuration.md#adobe-version-api-x-release-notes)). The endpoint Remediation keeps using the API only.
 - The `rdc.adobe.io` endpoint belongs to Adobe but is **not officially documented**. If it changes, detection falls back to binary age and the dashboard reports it; the current endpoint can be checked in the [Evergreen](https://github.com/aaronparker/evergreen) project.
 - The patch must match the installation (architecture and language). The default is 32-bit, single-language Reader (`x86` / `Single`).
 - **Next:** non-interactive authentication (certificate or managed identity) to schedule packaging and reporting, closing the loop without manual intervention.

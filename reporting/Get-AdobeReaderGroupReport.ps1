@@ -3,7 +3,8 @@
   Adobe Reader compliance report for the devices of an Entra ID group.
 
 .DESCRIPTION
-  1. Validates the Adobe API (rdc.adobe.io) and gets the latest published version.
+  1. Resolves the reference version: highest between the Adobe API (rdc.adobe.io)
+     and the release notes page (MSP verified on Adobe's server), or -Version.
   2. Reads the group's devices (nested groups included).
   3. Matches them with Intune managed devices and reads their detected apps.
   4. Classifies: UpToDate / Outdated / NoReader / NotInIntune / WrongObjectInGroup
@@ -56,7 +57,13 @@ param(
 
     [bool]$Simulate            = $true,    # $true = only shows what would change in the groups | $false = applies
     [bool]$RemoveCompliant     = $false,   # $true = removes devices that no longer qualify from each group
-    [bool]$ValidateApiOnly     = $false,   # $true = only tests the Adobe API and stops
+    [bool]$ValidateApiOnly     = $false,   # $true = only shows the Adobe versions (API x release notes) and stops
+
+    [string]$Version           = "",       # reference version. "" = automatic. Example: "26.003.22182"
+    [ValidateSet("Auto", "Api", "ReleaseNotes")]
+    [string]$VersionSource     = "Auto",   # Auto = highest between API and release notes
+    [string]$Arch              = "x86",    # used to check that the MSP exists for the release-notes version
+    [string]$Language          = "Single",
 
     [bool]$ReadPackageStatus   = $true,    # $true = reads the install status of the Win32 patch package
     [string]$PackagePrefix     = "Adobe Acrobat Reader Update",   # start of the app name created by the packaging script
@@ -84,7 +91,6 @@ function Write-Step {
 function Get-ScriptConfig {
     $writes = ($OutdatedGroup -or $ExceptionsGroup) -and -not $Simulate
     [pscustomobject]@{
-        AdobeApi     = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
         # Regex for the app name in the Intune inventory
         AppFilter    = '^Adobe Acrobat( Reader)?( DC)?( \(64-bit\))?( - .+)?$|^Adobe Acrobat Reader'
         # Regex for what is NOT Reader (avoids counting legacy Pro/Standard)
@@ -96,36 +102,6 @@ function Get-ScriptConfig {
         Scopes       = @("DeviceManagementManagedDevices.Read.All", "DeviceManagementApps.Read.All", "Device.Read.All",
                          $(if ($writes) { "GroupMember.ReadWrite.All" } else { "GroupMember.Read.All" }))
     }
-}
-
-# =====================================================================
-#  1. ADOBE API
-# =====================================================================
-function Test-AdobeApi {
-    param([Parameter(Mandatory)] [string]$Url)
-
-    Write-Host "`nValidating the Adobe API..." -ForegroundColor Cyan
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    try {
-        $resp = Invoke-RestMethod -Uri $Url -TimeoutSec 20 -UseBasicParsing
-    } catch {
-        Write-Host "API UNAVAILABLE: $($_.Exception.Message)" -ForegroundColor Red
-        return $null
-    }
-
-    $raw = $resp.products.reader[0].version
-    if (-not $raw) {
-        Write-Host "The API responded without 'products.reader[0].version'. The format may have changed." -ForegroundColor Red
-        return $null
-    }
-
-    try { $ver = [version]$raw } catch {
-        Write-Host "Unexpected version format: $raw" -ForegroundColor Red
-        return $null
-    }
-
-    Write-Host "API OK - latest Reader version: $raw" -ForegroundColor Green
-    [pscustomobject]@{ Text = $raw; Version = $ver }
 }
 
 # =====================================================================
@@ -943,7 +919,12 @@ try {
     $cfg = Get-ScriptConfig
     New-Item -ItemType Directory -Path $cfg.OutputFolder -Force | Out-Null
 
-    $latest = Test-AdobeApi -Url $cfg.AdobeApi
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) "common\AdobeReaderVersion.ps1")
+    Write-Host "`nAdobe Reader versions:" -ForegroundColor Cyan
+    $resolved = Resolve-AdobeReaderVersion -Arch $Arch -Language $Language -Source $VersionSource -Override $Version
+    Show-AdobeVersionTable -Resolved $resolved
+    $latest = $null
+    if ($resolved.Text) { $latest = [pscustomobject]@{ Text = $resolved.Text; Version = $resolved.Version } }
     if ($ValidateApiOnly) { return }
     if (-not $latest) { Write-Host "Without the reference version there is nothing to compare. Exiting." -ForegroundColor Red; return }
 
@@ -1122,7 +1103,7 @@ try {
     # ---- Summary ----
     Write-Step "Classification done."
     Write-Host "`n===== SUMMARY - $($g.displayName) =====" -ForegroundColor Cyan
-    Write-Host "Latest Adobe version: $($latest.Text)"
+    Write-Host "Reference version: $($latest.Text) (from $($resolved.Chosen))"
     $report | Group-Object Status | Sort-Object Count -Descending |
         Select-Object @{n = 'Status'; e = { $_.Name } }, Count | Format-Table -AutoSize | Out-Host
 

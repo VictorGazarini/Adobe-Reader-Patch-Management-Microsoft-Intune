@@ -2,7 +2,7 @@
 
 [`reporting/Get-AdobeReaderGroupReport.ps1`](../reporting/Get-AdobeReaderGroupReport.ps1) shows, for the devices of an Entra ID group, which ones have Reader, which ones are outdated and which ones are **exceptions** (require manual action). It always produces a report and can optionally update two groups.
 
-1. Validates the Adobe API (`rdc.adobe.io`) and gets the latest version
+1. Resolves the reference version: highest between the Adobe API (`rdc.adobe.io`) and the release notes page (MSP verified on Adobe's server), or `-Version` (see [Adobe version](menu-and-configuration.md#adobe-version-api-x-release-notes))
 2. Reads the devices of the query group (nested groups included). After the first run, only the members that joined or left are read (see [Group delta](#group-delta))
 3. Matches them with Intune managed devices (`azureADDeviceId`), read through the `DevicesWithInventory` export job (falls back to the paged device list), and reads the app inventory:
    - `DetectedApps` (default): reads only the Reader entries of the tenant "Discovered apps" list and, for each version, the devices that have it. A few dozen requests regardless of group size. Self-check: the devices returned must match the `deviceCount` Intune reports; otherwise it falls back to `Export`.
@@ -32,7 +32,9 @@ Defaults live in the script's `param()` block: open it in the PowerShell ISE, ad
 
 -Simulate          $true    # $true = only shows what would change in the groups
 -RemoveCompliant   $false   # $true = removes devices that no longer qualify from each group
--ValidateApiOnly   $false   # $true = only tests the Adobe API
+-ValidateApiOnly   $false   # $true = only shows the Adobe versions (API x release notes)
+-Version           ""       # reference version ("" = automatic), e.g. "26.003.22182"
+-VersionSource     "Auto"   # "Auto", "Api" or "ReleaseNotes"
 -InventorySource   "DetectedApps" # "DetectedApps", "Export" or "PerDevice"
 
 -ReadPackageStatus $true    # reads the install status of the Win32 patch package

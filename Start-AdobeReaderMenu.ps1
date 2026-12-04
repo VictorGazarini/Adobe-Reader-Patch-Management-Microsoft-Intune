@@ -16,7 +16,7 @@
   Configuration: config\settings.local.psd1 (if present) or config\settings.psd1.
 
   Dashboard (read-only, through Microsoft Graph):
-    - latest version published by Adobe
+    - Adobe versions: API (Download Center) x release notes (HTML) x version in use
     - package for that version in Intune and its rings (availability / deadline)
     - Remediation summary (when its name is set in the configuration)
 
@@ -33,7 +33,8 @@ $Scripts = @{
     Report = Join-Path $Root "reporting\Get-AdobeReaderGroupReport.ps1"
 }
 
-$AdobeApi = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
+# shared version logic (API x release notes)
+. (Join-Path $Root "common\AdobeReaderVersion.ps1")
 
 # READ scopes used by the dashboard and by the report in simulation mode
 $ReadScopes = @(
@@ -108,16 +109,47 @@ function Resolve-GroupId {
 # =====================================================================
 #  DASHBOARD DATA
 # =====================================================================
-function Get-AdobeLatest {
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $r = Invoke-RestMethod -Uri $AdobeApi -TimeoutSec 15 -UseBasicParsing
-        $v = $r.products.reader[0].version
-        if ($v) { return [pscustomobject]@{ Ok = $true; Version = $v; Error = $null } }
-        [pscustomobject]@{ Ok = $false; Version = $null; Error = "response without a version (format changed?)" }
-    } catch {
-        [pscustomobject]@{ Ok = $false; Version = $null; Error = $_.Exception.Message }
+function Get-VersionSource {
+    param($Cfg)
+    if ($Cfg.Adobe.VersionSource -in 'Auto', 'Api', 'ReleaseNotes') { $Cfg.Adobe.VersionSource } else { 'Auto' }
+}
+
+function Get-AdobeVersions {
+    param($Cfg, [string]$Override = "")
+    Resolve-AdobeReaderVersion -Arch $Cfg.Adobe.Arch -Language $Cfg.Adobe.Language `
+        -Source (Get-VersionSource $Cfg) -Override $Override
+}
+
+function Select-AdobeVersion {
+    # Shows API x release notes and asks which version to use.
+    # Enter = suggested version; typing another version checks that its MSP exists.
+    # Returns the version text, or $null when cancelled.
+    param($Cfg, [string]$Purpose = "use")
+
+    Write-Host ""
+    Write-Host "Adobe Reader versions:" -ForegroundColor Cyan
+    $res = Get-AdobeVersions -Cfg $Cfg
+    Show-AdobeVersionTable -Resolved $res -ShowUrl
+
+    $default = $res.Text
+    $prompt  = if ($default) { "Version to $Purpose [Enter = $default | type another version | 0 = cancel]" }
+               else          { "Version to $Purpose [type a version, e.g. 26.003.22182 | 0 = cancel]" }
+    $typed = (Read-Host $prompt).Trim()
+    if ($typed -eq '0') { return $null }
+    if (-not $typed) {
+        if (-not $default) { Write-Host "No version available." -ForegroundColor Red; return $null }
+        return $default
     }
+
+    if (-not (ConvertTo-AdobeVersion $typed)) { Write-Host "Invalid format. Use e.g. 26.003.22182." -ForegroundColor Red; return $null }
+    $msp = Get-AdobeMspInfo -Version $typed -Arch $Cfg.Adobe.Arch -Language $Cfg.Adobe.Language
+    Write-Host "Checking $($msp.Url) ..." -ForegroundColor DarkGray
+    if (-not (Test-AdobeMspAvailable -Url $msp.Url)) {
+        Write-Host "The MSP for $typed does not exist on Adobe's server (yet). Nothing was changed." -ForegroundColor Red
+        return $null
+    }
+    Write-Host "MSP found: $($msp.Name)" -ForegroundColor Green
+    $typed
 }
 
 function Get-PackageInfo {
@@ -194,9 +226,10 @@ function Show-Dashboard {
     Write-Host ("Installation  : {0} {1}" -f $Cfg.Adobe.Arch, $Cfg.Adobe.Language) -ForegroundColor DarkGray
     Write-Host ""
 
-    $adobe = Get-AdobeLatest
-    if ($adobe.Ok) { Write-Host ("Latest Adobe version : {0} (API OK)" -f $adobe.Version) -ForegroundColor Green }
-    else           { Write-Host ("Latest Adobe version : API UNAVAILABLE - {0}" -f $adobe.Error) -ForegroundColor Red }
+    Write-Host "Adobe versions:" -ForegroundColor Cyan
+    $adobe = Get-AdobeVersions -Cfg $Cfg
+    Show-AdobeVersionTable -Resolved $adobe
+    Write-Host ""
 
     try {
         Connect-GraphRead
@@ -206,12 +239,12 @@ function Show-Dashboard {
     }
 
     try {
-        $pkg = Get-PackageInfo -Cfg $Cfg -Latest $adobe.Version
+        $pkg = Get-PackageInfo -Cfg $Cfg -Latest $adobe.Text
         if (-not $pkg) {
             Write-Host "Intune package       : none found" -ForegroundColor Yellow
         } else {
             $color = if ($pkg.Current) { "Green" } else { "Yellow" }
-            $note  = if ($pkg.Current) { "" } elseif ($adobe.Ok) { "  <- no package for version $($adobe.Version) yet" } else { "" }
+            $note  = if ($pkg.Current) { "" } elseif ($adobe.Text) { "  <- no package for version $($adobe.Text) yet (option 2)" } else { "" }
             Write-Host ("Intune package       : {0} - created {1}{2}" -f $pkg.Version, $pkg.Created, $note) -ForegroundColor $color
             if ($pkg.Rings) {
                 foreach ($a in $pkg.Rings) {
@@ -273,10 +306,14 @@ function Invoke-CreatePatchPackage {
         return
     }
 
+    $ver = Select-AdobeVersion -Cfg $Cfg -Purpose "package"
+    if (-not $ver) { Write-Host "Cancelled."; return }
+
     $params = @{
         Arch     = $Cfg.Adobe.Arch
         Language = $Cfg.Adobe.Language
         WorkDir  = $Cfg.Package.WorkDir
+        Version  = $ver
     }
     if ($op -in '1', '2') {
         Connect-GraphRead
@@ -294,9 +331,9 @@ function Invoke-CreatePatchPackage {
     }
 
     $summary = switch ($op) {
-        '1' { "Create the package and assign it ONLY to the pilot group '$pilot'." }
-        '2' { "Create the package and assign it to the pilot '$pilot' and to the fleet group '$fleetText' starting in $($Cfg.Rings.RingDelayDays) days." }
-        '3' { "Create the package WITHOUT assignments." }
+        '1' { "Create the package $ver and assign it ONLY to the pilot group '$pilot'." }
+        '2' { "Create the package $ver and assign it to the pilot '$pilot' and to the fleet group '$fleetText' starting in $($Cfg.Rings.RingDelayDays) days." }
+        '3' { "Create the package $ver WITHOUT assignments." }
     }
     if (-not (Confirm-Action $summary)) { Write-Host "Cancelled."; return }
 
@@ -312,7 +349,11 @@ function Invoke-CreateFullPackage {
         return
     }
 
+    $ver = Select-AdobeVersion -Cfg $Cfg -Purpose "package"
+    if (-not $ver) { Write-Host "Cancelled."; return }
+
     $params = @{
+        Version     = $ver
         SourceDir   = $c.SourceDir
         Language    = $Cfg.Adobe.Language
         ProductCode = $c.ProductCode
@@ -325,9 +366,9 @@ function Invoke-CreateFullPackage {
     if ($groups) {
         Connect-GraphRead
         $params.TargetGroupIds = @($groups | ForEach-Object { Resolve-GroupId -Group $_ })
-        $msg = "Create the FULL package (baseline + latest MSP) and assign it as Required to: $($groups -join ', ')."
+        $msg = "Create the FULL package $ver (baseline + MSP) and assign it as Required to: $($groups -join ', ')."
     } else {
-        $msg = "Create the FULL package (baseline + latest MSP) WITHOUT assignments."
+        $msg = "Create the FULL package $ver (baseline + MSP) WITHOUT assignments."
     }
     if (-not (Confirm-Action $msg)) { Write-Host "Cancelled."; return }
 
@@ -357,6 +398,10 @@ function Invoke-Report {
     if ($typed) { $group = $typed }
     if (-not $group) { Write-Host "No group provided." -ForegroundColor Red; return }
 
+    # devices below this version are "Outdated"
+    $ver = Select-AdobeVersion -Cfg $Cfg -Purpose "compare against"
+    if (-not $ver) { Write-Host "Cancelled."; return }
+
     $params = @{
         QueryGroup      = $group
         OutdatedGroup   = $r.OutdatedGroup
@@ -367,6 +412,9 @@ function Invoke-Report {
         StaleSyncDays   = [int]$r.StaleSyncDays
         InventorySource = $r.InventorySource
         OutputFolder    = $r.OutputFolder
+        Version         = $ver
+        Arch            = $Cfg.Adobe.Arch
+        Language        = $Cfg.Adobe.Language
     }
 
     if ($Apply) {
@@ -375,7 +423,7 @@ function Invoke-Report {
             return
         }
         $targets = @($r.OutdatedGroup, $r.ExceptionsGroup | Where-Object { $_ }) -join " and "
-        if (-not (Confirm-Action "Generate the report for '$group' and CHANGE the groups: $targets.")) { Write-Host "Cancelled."; return }
+        if (-not (Confirm-Action "Generate the report for '$group' against version $ver and CHANGE the groups: $targets.")) { Write-Host "Cancelled."; return }
     }
 
     & $Scripts.Report @params
@@ -407,7 +455,7 @@ while ($true) {
     Write-Host "[2] Create patch package for the new version (rings)"
     Write-Host "[3] Group report (simulation)"
     Write-Host "[4] Group report and update groups (apply)"
-    Write-Host "[5] Test the Adobe API"
+    Write-Host "[5] Adobe versions (API x release notes)"
     Write-Host "[6] View/edit configuration"
     Write-Host "[7] Create full package (exceptions / new devices)"
     Write-Host "[0] Exit"
@@ -420,9 +468,13 @@ while ($true) {
             '3' { Invoke-Report -Cfg $cfg -Apply $false }
             '4' { Invoke-Report -Cfg $cfg -Apply $true }
             '5' {
-                $a = Get-AdobeLatest
-                if ($a.Ok) { Write-Host "API OK - latest version: $($a.Version)" -ForegroundColor Green }
-                else       { Write-Host "API UNAVAILABLE: $($a.Error)" -ForegroundColor Red }
+                Write-Host ""
+                Write-Host ("Adobe Reader versions (mode {0}, {1} {2}):" -f (Get-VersionSource $cfg), $cfg.Adobe.Arch, $cfg.Adobe.Language) -ForegroundColor Cyan
+                Show-AdobeVersionTable -Resolved (Get-AdobeVersions -Cfg $cfg) -ShowUrl
+                Write-Host ""
+                Write-Host "API = Reader Download Center (usually days behind a release)." -ForegroundColor DarkGray
+                Write-Host "Release notes = Adobe page (day 0); used only when the MSP is already on the server." -ForegroundColor DarkGray
+                Write-Host "Mode: Adobe.VersionSource in the configuration (Auto | Api | ReleaseNotes)." -ForegroundColor DarkGray
             }
             '6' { Show-Config -Cfg $cfg; $cfg = Get-MenuConfig }
             '7' { Invoke-CreateFullPackage -Cfg $cfg }

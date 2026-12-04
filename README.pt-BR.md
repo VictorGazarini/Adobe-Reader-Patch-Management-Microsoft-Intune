@@ -106,6 +106,7 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred
 
 ## Limitações conhecidas e próximos passos
 
+- A API `rdc.adobe.io` costuma atrasar alguns dias em relação ao lançamento. No modo `Auto`, os scripts de administração também leem a página de notas de versão e usam a versão dela assim que o MSP está no servidor da Adobe; qualquer versão pode ser forçada com `-Version`. A Remediation nos endpoints continua usando só a API.
 - A API `rdc.adobe.io` é da Adobe, mas **não é documentada**. Se mudar, a detecção cai no fallback e o painel mostra o aviso; o endpoint atual pode ser conferido no projeto [Evergreen](https://github.com/aaronparker/evergreen).
 - O patch precisa bater com a instalação (arquitetura e idioma). O padrão é Reader 32 bits pt-BR (`x86` / `Single`).
 - **Próximo passo:** autenticação não interativa (certificado ou managed identity) para agendar empacotamento e relatório, fechando o ciclo sem intervenção.

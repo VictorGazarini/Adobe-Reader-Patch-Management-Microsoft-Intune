@@ -6,8 +6,12 @@
 ==========================================================
    Adobe Reader - Update lifecycle
 ==========================================================
-Latest Adobe version : 26.003.22110 (API OK)
-Intune package       : 26.003.22110 - created 2026-12-01
+Adobe versions:
+  Adobe API (Download Center) : 26.003.22110
+  Release notes (HTML)        : 26.003.22182 (MSP available)
+  Version in use              : 26.003.22182 (from release notes, mode Auto)  <- newer than the API
+
+Intune package       : 26.003.22182 - created 2026-12-03
    Pilot-AdobeReader                   required  available: immediately      deadline: immediately
    Workstations-Country                required  available: 2026-12-08 08:00 deadline: 2026-12-10 08:00
 Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred | 0 failed | 0 pending
@@ -16,7 +20,7 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred | 0 f
 [2] Create patch package for the new version (rings)
 [3] Group report (simulation)
 [4] Group report and update groups (apply)
-[5] Test the Adobe API
+[5] Adobe versions (API x release notes)
 [6] View/edit configuration
 [7] Create full package (exceptions / new devices)
 [0] Exit
@@ -26,6 +30,24 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred | 0 f
 
 - The menu **only orchestrates**: it calls the scripts with the parameters from the configuration. The scripts keep working on their own (and can be scheduled).
 - Actions that change something (creating packages, applying group changes) require typing `YES`. Option 3 always runs the report in simulation mode.
+- Options 2, 3, 4 and 7 show the Adobe versions and ask which one to use: **Enter** keeps the suggested version, or type another one (e.g. `26.003.22182`). A typed version is accepted only if its MSP exists on Adobe's server.
+
+## Adobe version: API x release notes
+
+Adobe publishes a release in two places, not at the same time:
+
+| Source | What it is | Behavior |
+|---|---|---|
+| API | Reader Download Center (`rdc.adobe.io`) | Stable JSON, usually **days behind** a release |
+| Release notes | Acrobat/Reader release notes page (Continuous track) | Shows the release on **day 0**, but it is HTML: if Adobe changes the page, the reading fails and the API is used |
+
+`Adobe.VersionSource` defines the reference:
+
+- `Auto` (default): highest version between the two. The release-notes version is used **only when its MSP already exists** on `ardownload2.adobe.com` (HEAD request to the exact file the package will download).
+- `Api`: API only.
+- `ReleaseNotes`: release notes only.
+
+The scripts also accept `-Version 26.003.22182` (explicit version, always wins) and `-VersionSource`.
 - The dashboard is read-only (Graph). Packaging uses the IntuneWin32App module, which has its own sign-in: the first run may prompt twice.
 
 ## Configuration
@@ -38,7 +60,7 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred | 0 f
 
 | Section | Key | Purpose |
 |---|---|---|
-| `Adobe` | `Arch`, `Language` | Reader installation used across the fleet (`x86` / `Single` by default) |
+| `Adobe` | `Arch`, `Language`, `VersionSource` | Reader installation used across the fleet (`x86` / `Single` by default) and where the reference version comes from (`Auto`, `Api`, `ReleaseNotes`) |
 | `Rings` | `PilotGroup`, `FleetGroup`, `RingDelayDays`, `DeadlineDays` | Patch package deployment rings. `FleetGroup` is the ring 1 group (your own scope). In tenants shared with other countries or teams, never use All Devices; `'AllDevices'` is accepted only for tenants managed by a single team |
 | `Package` | `Prefix`, `WorkDir` | App name prefix in Intune and local working folder |
 | `FullPackage` | `SourceDir`, `ProductCode`, `TargetGroups`, `LogDir`, `MarkerKey` | Full package baseline, detection and assignment |

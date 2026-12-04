@@ -4,7 +4,8 @@
     Downloads the latest Adobe Acrobat Reader DC MSP, creates the Win32 app in Intune
     and configures supersedence over the previous version.
 .DESCRIPTION
-    - Queries the latest version from the Reader Download Center API (rdc.adobe.io)
+    - Version: highest between the Reader Download Center API (rdc.adobe.io) and the
+      release notes page (only when its MSP is already on Adobe's server), or -Version
     - Idempotent: if the version already exists in Intune, nothing happens
     - Creates the app with install command, detection rule and requirements
     - Supersedence (Update) over the previous package, keeping the chain short
@@ -39,6 +40,11 @@ param(
     # Signs in with your own account, no app registration required.
     [string]$ClientId   = "14d82eec-204b-4c2f-b7e8-296a70dab67e",
     [string]$WorkDir    = "C:\Temp\AdobeReaderPkg",
+    # Version. "" = automatic. Example: -Version 26.003.22182 (the MSP must exist on Adobe's server)
+    [string]$Version       = "",
+    # Auto = highest between API and release notes | Api = API only | ReleaseNotes = release notes only
+    [ValidateSet('Auto','Api','ReleaseNotes')]
+    [string]$VersionSource = 'Auto',
     # Rings. Without -PilotGroupId the package is created without any assignment.
     [string]$PilotGroupId   = "",    # ObjectId of the pilot group (ring 0)
     # ObjectId of the fleet group (ring 1). "" = no fleet ring.
@@ -76,12 +82,17 @@ $enUS = [Globalization.CultureInfo]::GetCultureInfo("en-US")
 
 try {
 
-# --- 1) Latest version from Adobe ---
-$api    = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
-$latest = (Invoke-RestMethod -Uri $api -UseBasicParsing).products.reader[0].version   # e.g. 26.003.22110
-$verNum = $latest -replace '\.', ''                                                    # e.g. 2600322110
-$detVer = ([version]$latest).ToString()                                                # e.g. 26.3.22110
-Write-Step "Latest Adobe version: $latest"
+# --- 1) Version to package (API x release notes, or -Version) ---
+. (Join-Path (Split-Path $PSScriptRoot -Parent) "common\AdobeReaderVersion.ps1")
+$resolved = Resolve-AdobeReaderVersion -Arch $Arch -Language $Language -Source $VersionSource -Override $Version
+Write-Host "Adobe Reader versions:" -ForegroundColor Cyan
+Show-AdobeVersionTable -Resolved $resolved -ShowUrl
+if (-not $resolved.Text) { throw "No usable Adobe version (API and release notes failed). Use -Version." }
+if ($resolved.OverrideText -and -not $resolved.OverrideMsp) { throw "The MSP for version $Version does not exist on Adobe's server: $($resolved.Msp.Url)" }
+$latest = $resolved.Text                                                               # e.g. 26.003.22182
+$verNum = $latest -replace '\.', ''                                                    # e.g. 2600322182
+$detVer = ([version]$latest).ToString()                                                # e.g. 26.3.22182
+Write-Step "Version to package: $latest"
 
 # --- 2) Connect to Intune and check whether it already exists ---
 Connect-MSIntuneGraph -TenantID $TenantId -ClientID $ClientId -Interactive

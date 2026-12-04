@@ -11,6 +11,11 @@
     Adobe = @{
         Arch     = 'x86'      # x86 = 32-bit Reader | x64 = 64-bit Reader
         Language = 'Single'   # Single = single language (e.g. pt-BR) | MUI = multilingual
+        # Where the reference version comes from:
+        #   Auto         = highest between the API and the release notes (MSP checked on Adobe's server)
+        #   Api          = Reader Download Center API only (usually days behind a release)
+        #   ReleaseNotes = release notes page only
+        VersionSource = 'Auto'
     }
 
     # Win32 patch package deployment rings

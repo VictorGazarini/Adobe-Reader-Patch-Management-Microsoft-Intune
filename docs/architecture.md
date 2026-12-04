@@ -10,7 +10,7 @@ Blue components belong to the automated update path; orange components handle ex
 
 | Layer | Components | Responsibility |
 |---|---|---|
-| **Adobe** | `rdc.adobe.io`, `ardownload2.adobe.com`, ARM update service | Source of truth for the latest version, MSP downloads, native updater |
+| **Adobe** | `rdc.adobe.io` API, release notes page, `ardownload2.adobe.com`, ARM update service | Source of truth for the latest version, MSP downloads, native updater |
 | **Admin workstation** | Menu, patch and full packaging scripts, report | Orchestration: builds packages, configures rings and groups, reads status |
 | **Microsoft Intune / Entra ID** | Win32 apps, Remediation, Entra groups, reports | Delivery, compliance auditing and targeting |
 | **Windows endpoint** | Custom image, ADMX profile, ARM, Delivery Optimization, endpoint scripts | Installation baseline, update mechanism and local execution |

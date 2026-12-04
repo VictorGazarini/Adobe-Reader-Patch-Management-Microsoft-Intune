@@ -12,7 +12,8 @@
         Use: EXCEPTION handling (patch errors 1603/1642) and new devices.
 
     Steps:
-      1. Queries the latest version from Adobe (rdc.adobe.io)
+      1. Resolves the version: highest between the Adobe API and the release notes
+         (MSP verified on Adobe's server), or -Version
       2. Idempotent: if the version already exists in Intune, nothing happens
       3. Copies the baseline (-SourceDir: AcroRead.msi, AcroRead.mst, Data1.cab...) into a staging folder
       4. Downloads the latest MSP (reuses the patch script download when available)
@@ -46,6 +47,11 @@ param(
     [string]$TenantId    = "organizations",
     [string]$ClientId    = "14d82eec-204b-4c2f-b7e8-296a70dab67e",
     [string]$WorkDir     = "C:\Temp\AdobeReaderPkg",
+
+    # Version. "" = automatic. Example: -Version 26.003.22182
+    [string]$Version       = "",
+    [ValidateSet('Auto','Api','ReleaseNotes')]
+    [string]$VersionSource = 'Auto',
 
     # Groups that receive the package as Required (e.g. exceptions, new devices). Empty = no assignment.
     [string[]]$TargetGroupIds = @(),
@@ -86,11 +92,16 @@ $enUS = [Globalization.CultureInfo]::GetCultureInfo("en-US")
 
 try {
 
-# --- 1) Latest version from Adobe ---
-$api    = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
-$latest = (Invoke-RestMethod -Uri $api -UseBasicParsing).products.reader[0].version   # e.g. 26.003.22110
-$verNum = $latest -replace '\.', ''                                                    # e.g. 2600322110
-Write-Step "Latest Adobe version: $latest"
+# --- 1) Version to package (API x release notes, or -Version) ---
+. (Join-Path (Split-Path $PSScriptRoot -Parent) "common\AdobeReaderVersion.ps1")
+$resolved = Resolve-AdobeReaderVersion -Arch $Arch -Language $Language -Source $VersionSource -Override $Version
+Write-Host "Adobe Reader versions:" -ForegroundColor Cyan
+Show-AdobeVersionTable -Resolved $resolved -ShowUrl
+if (-not $resolved.Text) { throw "No usable Adobe version (API and release notes failed). Use -Version." }
+if ($resolved.OverrideText -and -not $resolved.OverrideMsp) { throw "The MSP for version $Version does not exist on Adobe's server: $($resolved.Msp.Url)" }
+$latest = $resolved.Text                                                               # e.g. 26.003.22182
+$verNum = $latest -replace '\.', ''                                                    # e.g. 2600322182
+Write-Step "Version to package: $latest"
 
 # --- 2) Connect and check whether it already exists ---
 Connect-MSIntuneGraph -TenantID $TenantId -ClientID $ClientId -Interactive

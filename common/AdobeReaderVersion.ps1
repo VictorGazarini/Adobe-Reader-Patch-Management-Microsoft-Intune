@@ -54,7 +54,8 @@ function Test-AdobeMspAvailable {
     # $true when the MSP exists on Adobe's server (HEAD request, nothing is downloaded)
     param([Parameter(Mandatory)] [string]$Url)
     try {
-        $r = Invoke-WebRequest -Uri $Url -Method Head -UseBasicParsing -TimeoutSec 20
+        $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        $r = Invoke-WebRequest -Uri $Url -Method Head -UseBasicParsing -TimeoutSec 20 -UserAgent $ua
         return ($r.StatusCode -eq 200)
     } catch {
         return $false
@@ -80,7 +81,23 @@ function Get-AdobeReleaseNotesVersion {
     $url = "https://www.adobe.com/devnet-docs/acrobatetk/tools/ReleaseNotesDC/index.html"
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $html = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30).Content
+        # adobe.com rejects the default PowerShell user agent with 403 (bot protection):
+        # identify as a regular browser
+        $headers = @{
+            "Accept"          = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            "Accept-Language" = "en-US,en;q=0.9"
+        }
+        $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+        try {
+            $html = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30 -UserAgent $ua -Headers $headers).Content
+        } catch {
+            $code = 0
+            try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+            if ($code -eq 403) {
+                throw "HTTP 403 - blocked by Adobe's site or by the corporate proxy. Open $url in the browser of this machine: if it opens there, report it; if not, the proxy blocks it"
+            }
+            throw
+        }
         $found = [regex]::Matches($html, '(?<![\d.])(\d{2})\.(\d{3})\.(2\d{4})(?![\d])') | ForEach-Object { $_.Value } | Select-Object -Unique
         if (-not $found) { throw "no Continuous version found on the page (layout changed?)" }
         $best = $found | Sort-Object { [version]$_ } -Descending | Select-Object -First 1

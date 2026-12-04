@@ -7,16 +7,16 @@
 3. Matches them with Intune managed devices (`azureADDeviceId`) and reads the app inventory:
    - `Export` (default): Intune `AppInvRawData` report, a single request for the whole tenant. Suited for large tenants.
    - `PerDevice`: `detectedApps` of each device in batches of 20 via `$batch`. Used automatically if the export fails.
-4. Classifies each device: `UpToDate`, `Outdated`, `NoReader`, `NotInIntune` or `QueryError`
+4. Classifies each device: `UpToDate`, `Outdated`, `NoReader`, `NotInIntune`, `WrongObjectInGroup` or `QueryError`
 5. Reads the **install status of the Win32 patch package** (`getDeviceInstallStatusReport`) and flags an outdated device as an **exception** when:
    - the package **failed** (with the code and a translated reason: 1603, 1642, 1618, 3010, installed but not detected...), or
    - it has **not synced** for more than `-StaleSyncDays` days (powered off or off-network)
-6. Prints a summary by status, by version and by exception reason, and exports a full CSV to the Desktop
+6. Prints a summary by status, by version and by exception reason, and exports a full CSV to `reports\<yyyy-MM-dd>` inside the project folder
 7. Optionally updates through Graph `$batch` (20 operations per call):
    - **`-OutdatedGroup`:** every device below the latest version (tracking)
    - **`-ExceptionsGroup`:** exceptions only (action queue)
 
-   With `-RemoveCompliant`, devices that no longer qualify are removed from each group. Each item has its own status: 429 and 5xx go back to the queue honoring `Retry-After`; "already a member" counts as success. Errors are written to a `.txt` file on the Desktop.
+   With `-RemoveCompliant`, devices that no longer qualify are removed from each group. Each item has its own status: 429 and 5xx go back to the queue honoring `Retry-After`; "already a member" counts as success. Errors are written to a `.txt` file in the same reports folder.
 
 ## Parameters
 
@@ -35,7 +35,7 @@ Defaults live in the script's `param()` block: open it in the PowerShell ISE, ad
 -ReadPackageStatus $true    # reads the install status of the Win32 patch package
 -PackagePrefix     "Adobe Acrobat Reader Update"
 -StaleSyncDays     14       # outdated and no sync for longer than this = exception
--OutputFolder      ""       # "" = Desktop
+-OutputFolder      ""       # "" = <project>\reports\<yyyy-MM-dd>
 ```
 
 ```powershell
@@ -47,6 +47,32 @@ Defaults live in the script's `param()` block: open it in the PowerShell ISE, ad
 ```
 
 Target groups must be **assigned**, cloud-only and different from each other. Dynamic or on-premises synced groups are rejected. Removal only considers devices of the query group evaluated in the current run; other group members are never removed.
+
+## Device statuses
+
+| Status | Meaning |
+|---|---|
+| `UpToDate` | Reader at the latest version or newer |
+| `Outdated` | Reader below the latest version |
+| `NoReader` | Device in Intune, no Reader in the app inventory |
+| `NotInIntune` | No Intune-managed Windows device for this Entra object or name: not enrolled, stale object or non-Windows. These devices receive nothing from Intune (Remediation or packages) |
+| `WrongObjectInGroup` | The group holds a stale Entra object (e.g. ConfigMgr-only), while another object with the **same name** is the one managed by Intune. Common in hybrid environments after reimaging or re-joining. The `Note` column shows both device IDs: replace the group member with the Intune-managed object |
+| `QueryError` | The device inventory could not be read |
+
+Co-managed devices are enrolled in Intune and are classified normally. Whether they actually receive Intune apps depends on the co-management **Client apps** workload (Intune or Pilot Intune).
+
+## Reports folder
+
+Each run writes to `reports\<yyyy-MM-dd>\` inside the project folder (created automatically, excluded from Git):
+
+```
+reports\
+  2026-12-04\
+    AdobeReader_<group>_20261204_1512.csv
+    AdobeReader_Errors_Add_EXCEPTIONS_20261204_1513.txt   (only when group updates fail)
+```
+
+`-OutputFolder` (or `Report.OutputFolder` in the configuration) overrides the location.
 
 ## Handling exceptions
 

@@ -6,7 +6,9 @@
   1. Validates the Adobe API (rdc.adobe.io) and gets the latest published version.
   2. Reads the group's devices (nested groups included).
   3. Matches them with Intune managed devices and reads their detected apps.
-  4. Classifies: UpToDate / Outdated / NoReader / NotInIntune.
+  4. Classifies: UpToDate / Outdated / NoReader / NotInIntune / WrongObjectInGroup
+     (the group holds a stale Entra object while another object with the same
+     name is the one managed by Intune).
   5. Reads the install status of the Win32 patch package (created by
      New-AdobeReaderIntunePackage.ps1) and flags EXCEPTIONS: outdated devices
      where the package failed (with error code and reason) or that have not
@@ -51,7 +53,7 @@ param(
     [ValidateSet("Export", "PerDevice")]
     [string]$InventorySource   = "Export", # "Export" = AppInvRawData report (fast for large tenants)
                                            # "PerDevice" = detectedApps of each device via $batch
-    [string]$OutputFolder      = ""        # "" = Desktop
+    [string]$OutputFolder      = ""        # "" = <project>\reports\<yyyy-MM-dd>
 )
 
 $ErrorActionPreference = "Stop"
@@ -64,7 +66,10 @@ function Get-ScriptConfig {
         AppFilter    = '^Adobe Acrobat( Reader)?( DC)?( \(64-bit\))?( - .+)?$|^Adobe Acrobat Reader'
         # Regex for what is NOT Reader (avoids counting legacy Pro/Standard)
         AppExclude   = '\bPro\b|Standard|Customization|Language Pack|Update'
-        OutputFolder = if ($OutputFolder) { $OutputFolder } else { Join-Path $env:USERPROFILE "Desktop" }
+        # Default: reports\<date> inside the project folder (one folder per day)
+        OutputFolder = if ($OutputFolder) { $OutputFolder } else {
+            Join-Path (Split-Path $PSScriptRoot -Parent) ("reports\" + (Get-Date -Format "yyyy-MM-dd"))
+        }
         Scopes       = @("DeviceManagementManagedDevices.Read.All", "DeviceManagementApps.Read.All", "Device.Read.All",
                          $(if ($writes) { "GroupMember.ReadWrite.All" } else { "GroupMember.Read.All" }))
     }
@@ -561,6 +566,7 @@ function Get-ReaderFromDetectedApps {
 # =====================================================================
 try {
     $cfg = Get-ScriptConfig
+    New-Item -ItemType Directory -Path $cfg.OutputFolder -Force | Out-Null
 
     $latest = Test-AdobeApi -Url $cfg.AdobeApi
     if ($ValidateApiOnly) { return }
@@ -601,6 +607,16 @@ try {
 
     Write-Host "Loading Windows devices from Intune..."
     $intune = Get-IntuneWindowsDevices
+
+    # Name index of Intune devices: detects groups holding a stale Entra object
+    # (e.g. a ConfigMgr-only object) while another object with the same name is in Intune
+    $intuneByName = @{}
+    foreach ($d in $intune.Values) {
+        if (-not $d.deviceName) { continue }
+        $k = $d.deviceName.ToUpper()
+        $cur = $intuneByName[$k]
+        if (-not $cur -or [datetime]$d.lastSyncDateTime -gt [datetime]$cur.lastSyncDateTime) { $intuneByName[$k] = $d }
+    }
 
     $pairs = foreach ($m in $members) {
         [pscustomobject]@{ Entra = $m; Intune = $intune[$m.deviceId] }
@@ -654,10 +670,21 @@ try {
             PackageError     = $null
             Exception        = "No"
             ExceptionReason  = $null
+            Note             = $null
         }
 
         if (-not $p.Intune) {
-            $row.Status = "NotInIntune"
+            $twin = if ($p.Entra.displayName) { $intuneByName[$p.Entra.displayName.ToUpper()] } else { $null }
+            if ($twin) {
+                # Same name, different Entra object: the group holds the wrong (stale) object
+                $row.Status   = "WrongObjectInGroup"
+                $row.User     = $twin.userPrincipalName
+                $row.LastSync = ([datetime]$twin.lastSyncDateTime).ToString("yyyy-MM-dd HH:mm")
+                $row.Note     = "Group member deviceId $($p.Entra.deviceId) is not in Intune; the Intune-managed object for this name uses deviceId $($twin.azureADDeviceId). Replace the group member."
+            } else {
+                $row.Status = "NotInIntune"
+                $row.Note   = "No Intune-managed Windows device with this Entra object or name (not enrolled, stale object or non-Windows)"
+            }
         } else {
             $row.User     = $p.Intune.userPrincipalName
             $row.LastSync = ([datetime]$p.Intune.lastSyncDateTime).ToString("yyyy-MM-dd HH:mm")
@@ -733,6 +760,11 @@ try {
     $csv = Join-Path $cfg.OutputFolder $fileName
     $report | Export-Csv -Path $csv -NoTypeInformation -Delimiter ";" -Encoding UTF8
     Write-Host "Full report: $csv" -ForegroundColor Green
+
+    $wrong = @($report | Where-Object Status -eq 'WrongObjectInGroup')
+    if ($wrong) {
+        Write-Host ("{0} device(s) in the group point to a stale Entra object while another object with the same name is in Intune (see the Note column)." -f $wrong.Count) -ForegroundColor Yellow
+    }
 
     # ---- Update target groups ----
     if ($outdatedTarget) {

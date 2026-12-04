@@ -6,3 +6,6 @@ Output/
 
 # Configuracao local do menu (grupos e IDs do ambiente)
 config/settings.local.psd1
+
+# Generated reports
+reports/

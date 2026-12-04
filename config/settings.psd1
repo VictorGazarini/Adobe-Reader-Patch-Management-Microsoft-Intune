@@ -43,7 +43,7 @@
         RemoveCompliant = $false    # removes devices that no longer qualify from each group
         StaleSyncDays   = 14        # outdated and no sync for longer than this = exception
         InventorySource = 'Export'  # Export | PerDevice
-        OutputFolder    = ''        # '' = Desktop
+        OutputFolder    = ''        # '' = <project>\reports\<yyyy-MM-dd>
     }
 
     # Remediation (dashboard only)

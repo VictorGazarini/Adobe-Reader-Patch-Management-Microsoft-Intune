@@ -5,7 +5,9 @@
 .DESCRIPTION
     - Re-enables the "Adobe Acrobat Update Task" scheduled task
     - Sets the AdobeARMservice service to Automatic and starts it
-    - Runs AdobeARM.exe to force an immediate check/installation
+    - Sets the ARM mode back to 3 (automatic) when the ARM key exists and holds another value
+    - Starts the "Adobe Acrobat Update Task" (as Adobe configured it); falls back to
+      running AdobeARM.exe directly when the task cannot be started
     Does not change the bUpdater policy (owned by the ADMX profile).
     Run as SYSTEM, 64-bit PowerShell.
 #>
@@ -42,19 +44,43 @@ if ($svc) {
     $log += "ARM service missing"
 }
 
-# --- 3) Force an update check ---
-$arm = "${env:ProgramFiles(x86)}\Common Files\Adobe\ARM\1.0\AdobeARM.exe"
-if (-not (Test-Path $arm)) {
-    $arm = "$env:ProgramFiles\Common Files\Adobe\ARM\1.0\AdobeARM.exe"
+# --- 3) ARM mode (3 = download and install automatically) ---
+$armKey = @(
+    "HKLM:\SOFTWARE\WOW6432Node\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}",
+    "HKLM:\SOFTWARE\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($armKey) {
+    $mode = (Get-ItemProperty -Path $armKey -Name Mode -ErrorAction SilentlyContinue).Mode
+    if ($null -ne $mode -and $mode -ne 3) {
+        try {
+            Set-ItemProperty -Path $armKey -Name Mode -Value 3 -Type DWord -ErrorAction Stop
+            $log += "ARM mode $mode -> 3"
+        } catch { $log += "Failed to set ARM mode: $($_.Exception.Message)" }
+    }
 }
 
-if (Test-Path $arm) {
+# --- 4) Force an update check: the scheduled task first, AdobeARM.exe as fallback ---
+$started = $false
+if ($task) {
     try {
-        Start-Process -FilePath $arm -ErrorAction Stop
-        $log += "AdobeARM.exe started"
-    } catch { $log += "Failed to start AdobeARM.exe: $($_.Exception.Message)" }
-} else {
-    $log += "AdobeARM.exe not found"
+        Start-ScheduledTask -TaskName "Adobe Acrobat Update Task" -ErrorAction Stop
+        $log += "Update task started"
+        $started = $true
+    } catch { $log += "Unable to start the update task: $($_.Exception.Message)" }
+}
+if (-not $started) {
+    $arm = "${env:ProgramFiles(x86)}\Common Files\Adobe\ARM\1.0\AdobeARM.exe"
+    if (-not (Test-Path $arm)) {
+        $arm = "$env:ProgramFiles\Common Files\Adobe\ARM\1.0\AdobeARM.exe"
+    }
+    if (Test-Path $arm) {
+        try {
+            Start-Process -FilePath $arm -ErrorAction Stop
+            $log += "AdobeARM.exe started"
+        } catch { $log += "Failed to start AdobeARM.exe: $($_.Exception.Message)" }
+    } else {
+        $log += "AdobeARM.exe not found"
+    }
 }
 
 if ($log.Count -eq 0) { $log += "Nothing to fix in the update mechanism; check not started" }

@@ -45,7 +45,7 @@ A closed loop in which each component has a single responsibility and feeds the 
 ## Technical highlights
 
 - **Dynamic version baseline** from the Adobe Reader Download Center API, with an offline fallback based on binary age when the API is unreachable.
-- **Deployment rings:** immediate pilot and a delayed fleet ring targeting a configurable group (safe for tenants shared across countries or business units), with the previous package's assignments removed.
+- **Deployment rings:** immediate pilot and a delayed fleet ring targeting a configurable group (safe for tenants shared across countries or business units), with the deployments moved from the previous packages to the new one.
 - **Aligned grace period:** the Remediation detection fails a device only after the ring deadline, eliminating false *Recurred* states (the remediation triggers the updater, but installation takes minutes).
 - **Idempotent packaging:** scripts can run on a schedule; if the version already exists in Intune, nothing happens.
 - **Automatic supersedence** with a short chain, keeping well within Intune limits.

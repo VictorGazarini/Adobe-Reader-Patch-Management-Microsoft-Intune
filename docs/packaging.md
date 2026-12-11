@@ -25,7 +25,8 @@ Two Win32 packages are generated automatically: the **patch** package (fleet upd
    - **Ring 0 – pilot:** Required, available immediately
    - **Ring 1 – fleet group** (`-FleetGroupId`): Required, available after `-RingDelayDays` (default 7) at 08:00 device local time, deadline `-DeadlineDays` (default 2) later. Use a group of your own scope (e.g. all workstations of your country): in a tenant shared with other countries or teams, All Devices would reach them too. `-FleetGroupId AllDevices` is accepted for tenants managed by a single team. Without `-FleetGroupId`, only the pilot is assigned
    - The pilot is not excluded from ring 1: in Intune an exclusion overrides the inclusion of the same group and would cancel ring 0. Pilot devices are already up to date by day 7, so the detection rule skips them
-   - Removes the previous package's assignments, so there are never two active Required apps
+   - **Moves the deployments** when the fleet ring is created: every previous package of the same series (same name pattern, architecture and language) loses its assignments, and any extra group it had besides the pilot and fleet groups is moved to the new package (required on the fleet schedule, available as available, exclusions as exclusions). Tenant-wide targets (All Devices / All Users) are never moved. So there are never two versions deployed at the same time
+   - Pilot-only runs leave the previous package deployed to the fleet until the new one gets its fleet ring
    - `-NoFleet` assigns to the pilot only
 7. Optionally remove old packages (`-CleanupOld`)
 

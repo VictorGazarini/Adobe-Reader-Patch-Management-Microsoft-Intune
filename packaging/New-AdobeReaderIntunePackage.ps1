@@ -15,7 +15,10 @@
                          available after -RingDelayDays (window for ARM to update on its own).
                          Use a group of your own scope: in a tenant shared with other
                          countries or business units, "All Devices" would reach them too.
-    - Removes the previous package's assignments (the new one supersedes it)
+    - Moves the deployments: when the fleet ring is created, every previous package of
+      the same series loses its assignments and any extra group it had (besides the
+      pilot and fleet groups) is moved to the new package, on the fleet schedule.
+      Pilot-only runs leave the previous package deployed to the fleet.
     - Cleanup of old packages is optional
 .EXAMPLE
     # Create the package only (no assignments)
@@ -254,14 +257,58 @@ if ($PilotGroupId) {
         Write-Step ("Ring 1 (fleet {0}): available {1:yyyy-MM-dd HH:mm}, deadline {2:yyyy-MM-dd HH:mm}" -f $fleetLabel, $available, $deadline)
     }
 
-    # The previous package was superseded: remove its assignments so there are not two
-    # active Required apps (outdated devices would install the previous version first)
-    if ($previousApps.Count -gt 0) {
-        try {
-            Remove-IntuneWin32AppAssignment -ID $previousApps[0].id -ErrorAction Stop
-            Write-Step "Assignments removed from $($previousApps[0].displayName)"
-        } catch {
-            Write-Step "Unable to remove assignments from $($previousApps[0].displayName): $($_.Exception.Message)"
+    # Move the deployments from the previous packages to the new one.
+    # Only when the fleet ring was created: in a pilot-only run the fleet keeps the
+    # previous package until the new one is promoted.
+    if ($previousApps.Count -eq 0) {
+        Write-Step "No previous package: no deployment to move."
+    } elseif ($NoFleet -or -not $FleetGroupId) {
+        Write-Step "Pilot only: previous packages keep their assignments (fleet stays on the previous version)."
+    } else {
+        $ringGroups = @($PilotGroupId, $FleetGroupId)
+        $moved = @{}
+        foreach ($prev in $previousApps) {
+            $assignments = @(Get-IntuneWin32AppAssignment -ID $prev.id -WarningAction SilentlyContinue)
+            if (-not $assignments) { continue }
+
+            foreach ($a in $assignments) {
+                $type  = "$($a.Type)"
+                $gid   = "$($a.GroupID)"
+                $label = if ($a.GroupName) { "$($a.GroupName) ($gid)" } else { $gid }
+
+                if ($type -match 'allDevices|allLicensedUsers') {
+                    Write-Step "  [$($prev.displayName)] '$type' NOT moved (tenant-wide target - assign it by hand if really needed)"
+                    continue
+                }
+                if (-not $gid -or $ringGroups -contains $gid -or $moved.ContainsKey($gid)) { continue }
+
+                if ($type -match 'exclusion' -or "$($a.GroupMode)" -eq 'Exclude') {
+                    Add-IntuneWin32AppAssignmentGroup -Exclude -ID $app.id -GroupID $gid
+                    Write-Step "  Moved exclusion: $label"
+                } elseif ($a.Intent -eq 'required') {
+                    Add-IntuneWin32AppAssignmentGroup -Include -ID $app.id -GroupID $gid `
+                        -Intent required -Notification showReboot `
+                        -AvailableTime $available -DeadlineTime $deadline -UseLocalTime $true `
+                        -DeliveryOptimizationPriority notConfigured
+                    Write-Step "  Moved required: $label (fleet schedule)"
+                } elseif ($a.Intent -eq 'available') {
+                    Add-IntuneWin32AppAssignmentGroup -Include -ID $app.id -GroupID $gid `
+                        -Intent available -Notification showAll -DeliveryOptimizationPriority notConfigured
+                    Write-Step "  Moved available: $label"
+                } else {
+                    Write-Step "  [$($prev.displayName)] intent '$($a.Intent)' for $label NOT moved"
+                    continue
+                }
+                $moved[$gid] = $true
+            }
+
+            try {
+                Remove-IntuneWin32AppAssignment -ID $prev.id -ErrorAction Stop
+                Write-Step "Assignments removed from $($prev.displayName)"
+            } catch {
+                Write-Host "Unable to remove the assignments of $($prev.displayName): $($_.Exception.Message)" -ForegroundColor Red
+                Write-Host "Remove them by hand in Intune, or two versions stay deployed." -ForegroundColor Red
+            }
         }
     }
 } else {

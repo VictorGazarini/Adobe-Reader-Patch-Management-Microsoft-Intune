@@ -5,7 +5,7 @@
 .DESCRIPTION
     - Re-enables the "Adobe Acrobat Update Task" scheduled task
     - Sets the AdobeARMservice service to Automatic and starts it
-    - Sets the ARM mode back to 3 (automatic) when the ARM key exists and holds another value
+    - Sets the ARM update mode (iCheckReader / Legacy Mode) back to 3 (automatic) where it exists
     - Starts the "Adobe Acrobat Update Task" (as Adobe configured it); falls back to
       running AdobeARM.exe directly when the task cannot be started
     Does not change the bUpdater policy (owned by the ADMX profile).
@@ -45,17 +45,21 @@ if ($svc) {
 }
 
 # --- 3) ARM mode (3 = download and install automatically) ---
-$armKey = @(
-    "HKLM:\SOFTWARE\WOW6432Node\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}",
-    "HKLM:\SOFTWARE\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
-if ($armKey) {
-    $mode = (Get-ItemProperty -Path $armKey -Name Mode -ErrorAction SilentlyContinue).Mode
+# iCheckReader (main setting) and the per-product Legacy Mode, only where they exist
+$armModeValues = @(
+    @{ Key = "HKLM:\SOFTWARE\WOW6432Node\Adobe\Adobe ARM\1.0\ARM"; Name = "iCheckReader" },
+    @{ Key = "HKLM:\SOFTWARE\Adobe\Adobe ARM\1.0\ARM";             Name = "iCheckReader" },
+    @{ Key = "HKLM:\SOFTWARE\WOW6432Node\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}"; Name = "Mode" },
+    @{ Key = "HKLM:\SOFTWARE\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}";             Name = "Mode" }
+)
+foreach ($m in $armModeValues) {
+    if (-not (Test-Path $m.Key)) { continue }
+    $mode = (Get-ItemProperty -Path $m.Key -Name $m.Name -ErrorAction SilentlyContinue).($m.Name)
     if ($null -ne $mode -and $mode -ne 3) {
         try {
-            Set-ItemProperty -Path $armKey -Name Mode -Value 3 -Type DWord -ErrorAction Stop
-            $log += "ARM mode $mode -> 3"
-        } catch { $log += "Failed to set ARM mode: $($_.Exception.Message)" }
+            Set-ItemProperty -Path $m.Key -Name $m.Name -Value 3 -Type DWord -ErrorAction Stop
+            $log += "$($m.Name) $mode -> 3"
+        } catch { $log += "Failed to set $($m.Name): $($_.Exception.Message)" }
     }
 }
 

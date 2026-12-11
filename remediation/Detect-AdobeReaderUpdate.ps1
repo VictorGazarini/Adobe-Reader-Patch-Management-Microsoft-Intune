@@ -27,10 +27,14 @@ $MaxAgeDays = 45   # offline fallback: days without an update
 $ApiUrl     = "https://rdc.adobe.io/reader/products?lang=mui&site=enterprise&os=Windows%2011&api_key=dc-get-adobereader-cdn"
 $StateKey   = "HKLM:\SOFTWARE\IntuneRemediations\AdobeReaderUpdate"
 $PolicyKey  = "HKLM:\SOFTWARE\Policies\Adobe\Acrobat Reader\DC\FeatureLockDown"
-# ARM mode per product: 3 = download and install automatically (expected), 0 = manual
-$ArmModeKeys = @(
-    "HKLM:\SOFTWARE\WOW6432Node\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}",
-    "HKLM:\SOFTWARE\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}"
+# ARM update mode for Reader: 3 = download and install automatically (expected), 0 = manual.
+# Main setting: iCheckReader in ...\Adobe ARM\1.0\ARM. Per-product Mode in ...\Legacy\Reader\{code}.
+# Each one is checked only where it exists.
+$ArmModeValues = @(
+    @{ Key = "HKLM:\SOFTWARE\WOW6432Node\Adobe\Adobe ARM\1.0\ARM"; Name = "iCheckReader" },
+    @{ Key = "HKLM:\SOFTWARE\Adobe\Adobe ARM\1.0\ARM";             Name = "iCheckReader" },
+    @{ Key = "HKLM:\SOFTWARE\WOW6432Node\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}"; Name = "Mode" },
+    @{ Key = "HKLM:\SOFTWARE\Adobe\Adobe ARM\Legacy\Reader\{AC76BA86-7AD7-1046-7B44-AC0F074E4100}";             Name = "Mode" }
 )
 
 $codes  = [System.Collections.Generic.List[string]]::new()
@@ -120,11 +124,13 @@ if (-not $svc)                         { Add-Issue "ARM_MISSING"  "ARM service m
 elseif ($svc.StartType -eq 'Disabled') { Add-Issue "ARM_DISABLED" "ARM service disabled" }
 elseif ($svc.Status -ne 'Running')     { Add-Issue "ARM_STOPPED"  "ARM service stopped" }
 
-# ARM mode: only checked when the key exists (it is written by the installer / customization)
-$armKey = $ArmModeKeys | Where-Object { Test-Path $_ } | Select-Object -First 1
-if ($armKey) {
-    $mode = (Get-ItemProperty -Path $armKey -Name Mode -ErrorAction SilentlyContinue).Mode
-    if ($null -ne $mode -and $mode -ne 3) { Add-Issue "ARM_MODE" "ARM mode = $mode (expected 3 = automatic)" }
+# ARM mode: only checked where the value exists (written by the installer / customization)
+foreach ($m in $ArmModeValues) {
+    if (-not (Test-Path $m.Key)) { continue }
+    $mode = (Get-ItemProperty -Path $m.Key -Name $m.Name -ErrorAction SilentlyContinue).($m.Name)
+    if ($null -ne $mode -and $mode -ne 3) {
+        Add-Issue "ARM_MODE" "$($m.Name) = $mode (expected 3 = automatic)"
+    }
 }
 
 # --- 3) bUpdater policy (ADMX profile) ---

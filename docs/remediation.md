@@ -9,7 +9,7 @@ Scripts: [`remediation/Detect-AdobeReaderUpdate.ps1`](../remediation/Detect-Adob
 1. **Version:** compares the installed version with the latest version published by Adobe, queried from the Reader Download Center API (`rdc.adobe.io`). No version is hardcoded.
 2. **Grace period:** a device found outdated has `$GraceDays` (default: 10) before it is considered non-compliant. The value is aligned with the packaging rings (`RingDelayDays` 7 + `DeadlineDays` 2 + 1 day of margin): until then, ARM updates the device and, from day 7 on, the Win32 patch package does. The clock starts the **first** day the device is found outdated and restarts only when its installed version changes (the device made progress). A newer Adobe release does **not** restart it: otherwise a device with a broken updater could stay compliant forever when releases come less than 10 days apart. The state is stored in `HKLM\SOFTWARE\IntuneRemediations\AdobeReaderUpdate`. This also prevents false **Recurred** results: the remediation triggers the updater, but installation takes minutes and the post-remediation detection runs right after.
 3. **Offline fallback:** if the API is unreachable (proxy, firewall, endpoint change), detection falls back to the age of the executable (`$MaxAgeDays`, default: 45) and reports `API_UNAVAILABLE`. Scripts run as SYSTEM, which often does not use the user's proxy: count this code to know how many devices are judged by the fallback.
-4. **Update mechanism health:** the `Adobe Acrobat Update Task` scheduled task, the `AdobeARMservice` service, the ARM mode (`Mode` = 3, automatic, in `HKLM\SOFTWARE\WOW6432Node\Adobe\Adobe ARM\Legacy\Reader\{product code}`, checked only when the key exists) and the `bUpdater` policy.
+4. **Update mechanism health:** the `Adobe Acrobat Update Task` scheduled task, the `AdobeARMservice` service, the ARM update mode (`iCheckReader` = 3, automatic, in `HKLM\SOFTWARE\WOW6432Node\Adobe\Adobe ARM\1.0\ARM`, plus the per-product `Mode` in `...\Adobe ARM\Legacy\Reader\{product code}`; each value is checked only where it exists) and the `bUpdater` policy.
 
 Output format (*Pre-remediation detection output* column): `RESULT | CODES | Installed: X | details`. The codes are fixed, so the Remediation export can be counted with a pivot table:
 
@@ -32,7 +32,7 @@ Output format (*Pre-remediation detection output* column): `RESULT | CODES | Ins
 
 - Re-enables the ARM scheduled task
 - Sets the `AdobeARMservice` service to Automatic and starts it
-- Sets the ARM mode back to 3 when the key exists with another value
+- Sets `iCheckReader` / `Mode` back to 3 where they exist with another value
 - Starts the `Adobe Acrobat Update Task` (as Adobe configured it); runs `AdobeARM.exe` directly only when the task cannot be started
 
 It does not change the `bUpdater` policy, which is owned by the ADMX profile.

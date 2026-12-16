@@ -153,7 +153,7 @@ function Resolve-LicensedUser {
 # =====================================================================
 #  Sync (one run with the current values of the parameters)
 # =====================================================================
-function Connect-Graph {
+function Connect-LicensingGraph {
     param([switch]$Write)
     $scopes = @("User.Read.All", "DeviceManagementManagedDevices.Read.All", "Device.Read.All",
                 $(if ($Write) { "GroupMember.ReadWrite.All" } else { "GroupMember.Read.All" }))
@@ -174,7 +174,7 @@ function Invoke-LicensedSync {
     }
     if (-not $UsersGroup -and -not $entries) { throw "No users in $UsersFile." }
 
-    Connect-Graph -Write:(-not $Simulate)
+    Connect-LicensingGraph -Write:(-not $Simulate)
 
     Write-Step "Checking the groups..."
     $target = Get-TargetGroup -Value $Group
@@ -433,7 +433,7 @@ function Read-GroupId {
     }
 }
 
-try { Connect-Graph } catch { Write-Host "Unable to connect to Graph: $($_.Exception.Message)" -ForegroundColor Red }
+try { Connect-LicensingGraph } catch { Write-Host "Unable to connect to Graph: $($_.Exception.Message)" -ForegroundColor Red }
 
 while ($true) {
     $fileInfo = if (Test-Path $UsersFile) {

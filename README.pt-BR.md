@@ -93,6 +93,7 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred
 
 - [Arquitetura](docs/architecture.md)
 - [Menu e configuração](docs/menu-and-configuration.md)
+- [Máquinas com Acrobat licenciado](docs/licensing.md)
 - [Remediation: detecção e remediação](docs/remediation.md)
 - [Empacotamento: patch e pacote completo](docs/packaging.md)
 - [Relatório e fila de exceções](docs/reporting.md)

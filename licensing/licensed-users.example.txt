@@ -1,0 +1,8 @@
+# Users with an Adobe Acrobat license - one per line.
+# Copy this file to licensed-users.txt (same folder) and fill it in.
+# licensed-users.txt is in .gitignore: it never goes to the repository.
+#
+# Full UPN:
+user1@contoso.com
+# UPN prefix (matches user2@<any domain>) or mailNickname:
+user2

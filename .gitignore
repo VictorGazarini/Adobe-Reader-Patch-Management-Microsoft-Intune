@@ -9,3 +9,6 @@ config/settings.local.psd1
 
 # Generated reports
 reports/
+
+# Licensed users list (company data)
+licensing/licensed-users.txt

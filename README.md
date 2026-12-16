@@ -93,6 +93,7 @@ Remediation          : 18240 OK | 312 with issues | 290 fixed | 9 recurred
 
 - [Architecture](docs/architecture.md)
 - [Menu and configuration](docs/menu-and-configuration.md)
+- [Licensed Acrobat devices](docs/licensing.md)
 - [Remediation: detection and remediation](docs/remediation.md)
 - [Packaging: patch and full package](docs/packaging.md)
 - [Reporting and exception queue](docs/reporting.md)

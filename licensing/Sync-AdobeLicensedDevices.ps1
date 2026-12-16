@@ -23,7 +23,13 @@
     5. Writes a CSV to <project>\reports\<yyyy-MM-dd>\LicensedDevices_<time>.csv
 
     Simulation by default: nothing is changed until -Simulate $false.
+    Without -Group, opens an interactive menu (groups and options are remembered in
+    licensing.settings.json next to this script, which is not versioned).
     Compatible with Windows PowerShell 5.1.
+
+.EXAMPLE
+    # Interactive menu
+    .\licensing\Sync-AdobeLicensedDevices.ps1
 
 .EXAMPLE
     # Review only, users from an Entra user group
@@ -38,8 +44,7 @@
     .\licensing\Sync-AdobeLicensedDevices.ps1 -Group "<group ObjectId>" -Simulate $false
 #>
 param(
-    [Parameter(Mandatory)]
-    [string]$Group,                          # name or ObjectId of the ASSIGNED device group
+    [string]$Group        = "",              # name or ObjectId of the ASSIGNED device group ("" = menu)
     [string]$UsersGroup   = "",              # name or ObjectId of the USER group with the licensed users
     [string]$UsersFile    = "",              # used only without -UsersGroup. "" = licensed-users.txt next to this script
     [bool]$Simulate       = $true,           # $true = report only, no group change
@@ -50,6 +55,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$script:Clock = [System.Diagnostics.Stopwatch]::new()
+$script:LastCsv = $null
+function Write-Step {
+    param([string]$Message)
+    Write-Host ("[{0}] {1}" -f $script:Clock.Elapsed.ToString("hh\:mm\:ss"), $Message) -ForegroundColor DarkCyan
+}
 $ProjectRoot = Split-Path $PSScriptRoot -Parent
 if (-not $UsersFile)    { $UsersFile = Join-Path $PSScriptRoot "licensed-users.txt" }
 if (-not $OutputFolder) { $OutputFolder = Join-Path $ProjectRoot ("reports\" + (Get-Date -Format "yyyy-MM-dd")) }
@@ -145,214 +156,319 @@ function Resolve-LicensedUser {
 }
 
 # =====================================================================
-#  Execution
+#  Sync (one run with the current values of the parameters)
 # =====================================================================
-$entries = @()
-if (Test-Path $UsersFile) {
-    $entries = @(Get-Content -Path $UsersFile -Encoding UTF8 |
-        ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') } | Select-Object -Unique)
-    Write-Host "Users listed in the file: $($entries.Count) ($UsersFile)" -ForegroundColor Cyan
-} elseif (-not $UsersGroup) {
-    throw "Users file not found: $UsersFile`nUse -UsersGroup, or create the file with one user per line (see licensed-users.example.txt)."
-}
-if (-not $UsersGroup -and -not $entries) { throw "No users in $UsersFile." }
-
-$scopes = @("User.Read.All", "DeviceManagementManagedDevices.Read.All", "Device.Read.All",
-            $(if ($Simulate) { "GroupMember.Read.All" } else { "GroupMember.ReadWrite.All" }))
-$ctx = Get-MgContext
-if (-not $ctx -or @($scopes | Where-Object { $ctx.Scopes -notcontains $_ })) { Connect-MgGraph -Scopes $scopes -NoWelcome }
-Write-Host "Connected to Graph as $((Get-MgContext).Account)" -ForegroundColor Green
-
-$target = Get-TargetGroup -Value $Group
-Write-Host "Target group: $($target.displayName) ($($target.id))" -ForegroundColor Cyan
-
-# ---- 1) Users ----
-$users = @{}      # userId -> user
-$rows  = [System.Collections.Generic.List[object]]::new()
-function Resolve-FileEntries {
-    # file lines -> users (adds a "not found" row for each miss)
-    $resolved = @{}
-    foreach ($e in $entries) {
-        $u = Resolve-LicensedUser -Entry $e
-        if ($u) {
-            $resolved["$($u.id)"] = $u
-        } else {
-            Write-Host "  User not found: $e" -ForegroundColor Yellow
-            $rows.Add([pscustomobject]@{ ListedAs = $e; User = ""; Device = ""; Source = "USER NOT FOUND"; LastSync = ""; LastLogon = ""; AdobeApps = ""; EntraObjectId = ""; Action = "" })
-        }
+function Invoke-LicensedSync {
+    $script:Clock.Restart()
+    $entries = @()
+    if (Test-Path $UsersFile) {
+        $entries = @(Get-Content -Path $UsersFile -Encoding UTF8 |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') } | Select-Object -Unique)
+        Write-Host "Users listed in the file: $($entries.Count) ($UsersFile)" -ForegroundColor Cyan
+    } elseif (-not $UsersGroup) {
+        throw "Users file not found: $UsersFile`nUse -UsersGroup, or create the file with one user per line (see licensed-users.example.txt)."
     }
-    $resolved
-}
+    if (-not $UsersGroup -and -not $entries) { throw "No users in $UsersFile." }
 
-if ($UsersGroup) {
-    $src = Get-GroupByValue -Value $UsersGroup
-    Write-Host "Licensed users group: $($src.displayName) ($($src.id))" -ForegroundColor Cyan
-    if ($src.id -eq $target.id) { throw "-UsersGroup and -Group must be different groups (users group x devices group)." }
+    $scopes = @("User.Read.All", "DeviceManagementManagedDevices.Read.All", "Device.Read.All",
+                $(if ($Simulate) { "GroupMember.Read.All" } else { "GroupMember.ReadWrite.All" }))
+    $ctx = Get-MgContext
+    if (-not $ctx -or @($scopes | Where-Object { $ctx.Scopes -notcontains $_ })) { Connect-MgGraph -Scopes $scopes -NoWelcome }
+    Write-Host "Connected to Graph as $((Get-MgContext).Account)" -ForegroundColor Green
 
-    # current members (source of truth)
-    $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups/$($src.id)/transitiveMembers/microsoft.graph.user?`$select=id,userPrincipalName,displayName&`$top=999" -Activity "Licensed users")
-    foreach ($u in $list) { $users["$($u.id)"] = $u }
-    Write-Host "Users already in the group: $($users.Count)"
+    Write-Step "Checking the groups..."
+    $target = Get-TargetGroup -Value $Group
+    Write-Host "Target group: $($target.displayName) ($($target.id))" -ForegroundColor Cyan
 
-    # 1a) file -> user group (add only)
-    if ($entries) {
-        $fromFile = Resolve-FileEntries
-        $newUsers = @($fromFile.Values | Where-Object { -not $users.ContainsKey("$($_.id)") })
-        if ($newUsers) {
-            Write-Host "Users from the file NOT in the group yet: $($newUsers.Count)" -ForegroundColor Cyan
-            $newUsers | ForEach-Object { Write-Host "  + $($_.userPrincipalName)" }
-            if ($Simulate) {
-                Write-Host "  (simulation: they would be added to '$($src.displayName)')" -ForegroundColor Yellow
+    # ---- 1) Users ----
+    Write-Step "Reading the licensed users..."
+    $users = @{}      # userId -> user
+    $rows  = [System.Collections.Generic.List[object]]::new()
+    function Resolve-FileEntries {
+        # file lines -> users (adds a "not found" row for each miss)
+        $resolved = @{}
+        foreach ($e in $entries) {
+            $u = Resolve-LicensedUser -Entry $e
+            if ($u) {
+                $resolved["$($u.id)"] = $u
             } else {
-                if ($src.groupTypes -contains 'DynamicMembership') { throw "Users group '$($src.displayName)' is dynamic: users cannot be added to it." }
-                if ($src.onPremisesSyncEnabled) { throw "Users group '$($src.displayName)' is synced from AD: add the users there." }
-                foreach ($u in $newUsers) {
-                    try {
-                        $body = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$($u.id)" } | ConvertTo-Json
-                        Invoke-GraphRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/groups/$($src.id)/members/`$ref" -Body $body | Out-Null
-                        Write-Host "  Added to the users group: $($u.userPrincipalName)" -ForegroundColor Green
-                    } catch {
-                        if ("$($_.Exception.Message)" -notmatch 'already exist') { Write-Host "  Failed to add $($u.userPrincipalName): $($_.Exception.Message)" -ForegroundColor Red }
+                Write-Host "  User not found: $e" -ForegroundColor Yellow
+                $rows.Add([pscustomobject]@{ ListedAs = $e; User = ""; Device = ""; Source = "USER NOT FOUND"; LastSync = ""; LastLogon = ""; AdobeApps = ""; EntraObjectId = ""; Action = "" })
+            }
+        }
+        $resolved
+    }
+
+    if ($UsersGroup) {
+        $src = Get-GroupByValue -Value $UsersGroup
+        Write-Host "Licensed users group: $($src.displayName) ($($src.id))" -ForegroundColor Cyan
+        if ($src.id -eq $target.id) { throw "-UsersGroup and -Group must be different groups (users group x devices group)." }
+
+        # current members (source of truth)
+        $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups/$($src.id)/transitiveMembers/microsoft.graph.user?`$select=id,userPrincipalName,displayName&`$top=999" -Activity "Licensed users")
+        foreach ($u in $list) { $users["$($u.id)"] = $u }
+        Write-Host "Users already in the group: $($users.Count)"
+
+        # 1a) file -> user group (add only)
+        if ($entries) {
+            $fromFile = Resolve-FileEntries
+            $newUsers = @($fromFile.Values | Where-Object { -not $users.ContainsKey("$($_.id)") })
+            if ($newUsers) {
+                Write-Host "Users from the file NOT in the group yet: $($newUsers.Count)" -ForegroundColor Cyan
+                $newUsers | ForEach-Object { Write-Host "  + $($_.userPrincipalName)" }
+                if ($Simulate) {
+                    Write-Host "  (simulation: they would be added to '$($src.displayName)')" -ForegroundColor Yellow
+                } else {
+                    if ($src.groupTypes -contains 'DynamicMembership') { throw "Users group '$($src.displayName)' is dynamic: users cannot be added to it." }
+                    if ($src.onPremisesSyncEnabled) { throw "Users group '$($src.displayName)' is synced from AD: add the users there." }
+                    foreach ($u in $newUsers) {
+                        try {
+                            $body = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$($u.id)" } | ConvertTo-Json
+                            Invoke-GraphRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/groups/$($src.id)/members/`$ref" -Body $body | Out-Null
+                            Write-Host "  Added to the users group: $($u.userPrincipalName)" -ForegroundColor Green
+                        } catch {
+                            if ("$($_.Exception.Message)" -notmatch 'already exist') { Write-Host "  Failed to add $($u.userPrincipalName): $($_.Exception.Message)" -ForegroundColor Red }
+                        }
                     }
                 }
-            }
-            # the devices of these users are included in this run too (also in simulation)
-            foreach ($u in $newUsers) { $users["$($u.id)"] = $u }
-        } else {
-            Write-Host "All users from the file are already in the group." -ForegroundColor Green
-        }
-    }
-    if ($users.Count -eq 0) { throw "The group '$($src.displayName)' has no users and the file added none." }
-    $entries = @($users.Values | ForEach-Object { $_.userPrincipalName })
-} else {
-    $users = Resolve-FileEntries
-}
-Write-Host "Users resolved: $($users.Count) of $($entries.Count)" -ForegroundColor Green
-if ($users.Count -eq 0) { throw "No licensed user resolved." }
-
-# ---- 2) Devices per user ----
-# key = Intune device id -> @{ Device; Users (list); Sources (set); LastLogon }
-$devices = @{}
-function Add-Found {
-    param($Dev, $User, [string]$Source, $LastLogon)
-    if ("$($Dev.operatingSystem)" -and "$($Dev.operatingSystem)" -notmatch 'Windows') { return }
-    $k = "$($Dev.id)"
-    if (-not $devices.ContainsKey($k)) {
-        $devices[$k] = @{ Device = $Dev; Users = [System.Collections.Generic.List[string]]::new(); Sources = @{}; LastLogon = $null }
-    }
-    if (-not $devices[$k].Users.Contains($User.userPrincipalName)) { $devices[$k].Users.Add($User.userPrincipalName) }
-    $devices[$k].Sources[$Source] = $true
-    if ($LastLogon) { $devices[$k].LastLogon = $LastLogon }
-}
-
-$devSel = "id,deviceName,azureADDeviceId,userPrincipalName,lastSyncDateTime,operatingSystem"
-foreach ($u in $users.Values) {
-    $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/users/$($u.id)/managedDevices?`$select=$devSel" -Activity "Devices of $($u.userPrincipalName)")
-    foreach ($d in $list) { Add-Found -Dev $d -User $u -Source "PrimaryUser" }
-}
-Write-Host "Devices by primary user: $($devices.Count)"
-
-if ($IncludeLoggedOn) {
-    # usersLoggedOn is only on the beta endpoint and cannot be filtered server-side:
-    # reads the Windows devices once (a few dozen pages) and matches locally
-    Write-Host "Reading recent sign-ins on Windows devices (usersLoggedOn)..."
-    try {
-        $limit = (Get-Date).AddDays(-$LoggedOnDays)
-        $uri = "https://graph.microsoft.com/beta/deviceManagement/managedDevices?`$filter=operatingSystem eq 'Windows'&`$select=$devSel,usersLoggedOn&`$top=1000"
-        foreach ($d in (Invoke-GraphPaged -Uri $uri -Activity "Windows devices (sign-ins)")) {
-            foreach ($l in @($d.usersLoggedOn)) {
-                if (-not $l -or -not $users.ContainsKey("$($l.userId)")) { continue }
-                $when = $null; try { $when = [datetime]$l.lastLogOnDateTime } catch { }
-                if ($when -and $when -lt $limit) { continue }
-                Add-Found -Dev $d -User $users["$($l.userId)"] -Source "LoggedOn" -LastLogon $when
+                # the devices of these users are included in this run too (also in simulation)
+                foreach ($u in $newUsers) { $users["$($u.id)"] = $u }
+            } else {
+                Write-Host "All users from the file are already in the group." -ForegroundColor Green
             }
         }
-        Write-Host "Devices including recent sign-ins: $($devices.Count)"
-    } catch {
-        Write-Host "Unable to read usersLoggedOn ($($_.Exception.Message)). Using primary user only." -ForegroundColor Yellow
+        if ($users.Count -eq 0) { throw "The group '$($src.displayName)' has no users and the file added none." }
+        $entries = @($users.Values | ForEach-Object { $_.userPrincipalName })
+    } else {
+        $users = Resolve-FileEntries
     }
-}
+    Write-Host "Users resolved: $($users.Count) of $($entries.Count)" -ForegroundColor Green
+    if ($users.Count -eq 0) { throw "No licensed user resolved." }
 
-# ---- 3) Entra object + Adobe products of each device ----
-$entraIds = @{}     # Intune id -> Entra object id
-$i = 0
-foreach ($k in @($devices.Keys)) {
-    $i++
-    $d = $devices[$k].Device
-    Write-Progress -Activity "Checking devices" -Status "$i of $($devices.Count): $($d.deviceName)" -PercentComplete ([int]($i / [Math]::Max($devices.Count, 1) * 100))
-    if ($d.azureADDeviceId -and $d.azureADDeviceId -ne '00000000-0000-0000-0000-000000000000') {
-        $e = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/devices?`$filter=deviceId eq '$($d.azureADDeviceId)'&`$select=id")
-        if ($e.Count -ge 1) { $entraIds[$k] = $e[0].id }
+    # ---- 2) Devices per user ----
+    # key = Intune device id -> @{ Device; Users (list); Sources (set); LastLogon }
+    $devices = @{}
+    function Add-Found {
+        param($Dev, $User, [string]$Source, $LastLogon)
+        if ("$($Dev.operatingSystem)" -and "$($Dev.operatingSystem)" -notmatch 'Windows') { return }
+        $k = "$($Dev.id)"
+        if (-not $devices.ContainsKey($k)) {
+            $devices[$k] = @{ Device = $Dev; Users = [System.Collections.Generic.List[string]]::new(); Sources = @{}; LastLogon = $null }
+        }
+        if (-not $devices[$k].Users.Contains($User.userPrincipalName)) { $devices[$k].Users.Add($User.userPrincipalName) }
+        $devices[$k].Sources[$Source] = $true
+        if ($LastLogon) { $devices[$k].LastLogon = $LastLogon }
     }
-    $apps = ""
-    try {
-        $det = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/beta/deviceManagement/managedDevices/$k/detectedApps?`$select=displayName,version")
-        $apps = (@($det | Where-Object { $_.displayName -match 'Adobe Acrobat' } |
-                  ForEach-Object { "$($_.displayName) $($_.version)" }) -join "; ")
-    } catch { $apps = "(unavailable)" }
-    $devices[$k].Apps = $apps
+
+    Write-Step "Looking up the devices of each user (primary user)..."
+    $devSel = "id,deviceName,azureADDeviceId,userPrincipalName,lastSyncDateTime,operatingSystem"
+    foreach ($u in $users.Values) {
+        $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/users/$($u.id)/managedDevices?`$select=$devSel" -Activity "Devices of $($u.userPrincipalName)")
+        foreach ($d in $list) { Add-Found -Dev $d -User $u -Source "PrimaryUser" }
+    }
+    Write-Host "Devices by primary user: $($devices.Count)"
+
+    if ($IncludeLoggedOn) {
+        # usersLoggedOn is only on the beta endpoint and cannot be filtered server-side:
+        # reads the Windows devices once (a few dozen pages) and matches locally
+        Write-Step "Reading recent sign-ins on Windows devices (usersLoggedOn, a few minutes on large tenants)..."
+        try {
+            $limit = (Get-Date).AddDays(-$LoggedOnDays)
+            $uri = "https://graph.microsoft.com/beta/deviceManagement/managedDevices?`$filter=operatingSystem eq 'Windows'&`$select=$devSel,usersLoggedOn&`$top=1000"
+            foreach ($d in (Invoke-GraphPaged -Uri $uri -Activity "Windows devices (sign-ins)")) {
+                foreach ($l in @($d.usersLoggedOn)) {
+                    if (-not $l -or -not $users.ContainsKey("$($l.userId)")) { continue }
+                    $when = $null; try { $when = [datetime]$l.lastLogOnDateTime } catch { }
+                    if ($when -and $when -lt $limit) { continue }
+                    Add-Found -Dev $d -User $users["$($l.userId)"] -Source "LoggedOn" -LastLogon $when
+                }
+            }
+            Write-Host "Devices including recent sign-ins: $($devices.Count)"
+        } catch {
+            Write-Host "Unable to read usersLoggedOn ($($_.Exception.Message)). Using primary user only." -ForegroundColor Yellow
+        }
+    }
+
+    # ---- 3) Entra object + Adobe products of each device ----
+    Write-Step "Checking each device (Entra object and Adobe products)..."
+    $entraIds = @{}     # Intune id -> Entra object id
+    $i = 0
+    foreach ($k in @($devices.Keys)) {
+        $i++
+        $d = $devices[$k].Device
+        Write-Progress -Activity "Checking devices" -Status "$i of $($devices.Count): $($d.deviceName)" -PercentComplete ([int]($i / [Math]::Max($devices.Count, 1) * 100))
+        if ($d.azureADDeviceId -and $d.azureADDeviceId -ne '00000000-0000-0000-0000-000000000000') {
+            $e = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/devices?`$filter=deviceId eq '$($d.azureADDeviceId)'&`$select=id")
+            if ($e.Count -ge 1) { $entraIds[$k] = $e[0].id }
+        }
+        $apps = ""
+        try {
+            $det = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/beta/deviceManagement/managedDevices/$k/detectedApps?`$select=displayName,version")
+            $apps = (@($det | Where-Object { $_.displayName -match 'Adobe Acrobat' } |
+                      ForEach-Object { "$($_.displayName) $($_.version)" }) -join "; ")
+        } catch { $apps = "(unavailable)" }
+        $devices[$k].Apps = $apps
+    }
+    Write-Progress -Activity "Checking devices" -Completed
+
+    # ---- 4) Group membership ----
+    Write-Step "Comparing with the devices group..."
+    $members = @{}
+    foreach ($m in (Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups/$($target.id)/members/microsoft.graph.device?`$select=id,displayName&`$top=999")) {
+        $members["$($m.id)"] = $m.displayName
+    }
+    $wanted = @{}
+    foreach ($k in $entraIds.Keys) { $wanted[$entraIds[$k]] = $true }
+
+    $toAdd    = @($wanted.Keys | Where-Object { -not $members.ContainsKey($_) })
+    $toRemove = if ($RemoveStale) { @($members.Keys | Where-Object { -not $wanted.ContainsKey($_) }) } else { @() }
+
+    foreach ($k in $devices.Keys) {
+        $x = $devices[$k]; $d = $x.Device
+        $oid = $entraIds[$k]
+        $action = if (-not $oid) { "NO ENTRA OBJECT" } elseif ($toAdd -contains $oid) { "ADD" } else { "already member" }
+        $rows.Add([pscustomobject]@{
+            ListedAs      = ($x.Users -join "; ")
+            User          = ($x.Users -join "; ")
+            Device        = $d.deviceName
+            Source        = (@($x.Sources.Keys | Sort-Object) -join "+")
+            LastSync      = $(try { ([datetime]$d.lastSyncDateTime).ToString("yyyy-MM-dd") } catch { "" })
+            LastLogon     = $(if ($x.LastLogon) { $x.LastLogon.ToString("yyyy-MM-dd") } else { "" })
+            AdobeApps     = $x.Apps
+            EntraObjectId = $oid
+            Action        = $action
+        })
+    }
+    foreach ($oid in $toRemove) {
+        $rows.Add([pscustomobject]@{ ListedAs = ""; User = ""; Device = $members[$oid]; Source = "no listed user"; LastSync = ""; LastLogon = ""; AdobeApps = ""; EntraObjectId = $oid; Action = "REMOVE" })
+    }
+
+    # ---- 5) Output ----
+    New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+    $csv = Join-Path $OutputFolder ("LicensedDevices_{0}.csv" -f (Get-Date -Format "HHmmss"))
+    $rows | Export-Csv -Path $csv -NoTypeInformation -Encoding UTF8 -Delimiter ';'
+    $script:LastCsv = $csv
+
+    $rows | Where-Object { $_.Device } | Sort-Object User, Device |
+        Format-Table User, Device, Source, LastSync, AdobeApps, Action -AutoSize | Out-Host
+    Write-Host ("Devices found: {0} | to add: {1} | to remove: {2} | users not found: {3}" -f `
+        $devices.Count, $toAdd.Count, $toRemove.Count, ($entries.Count - $users.Count)) -ForegroundColor Cyan
+    Write-Host "CSV: $csv" -ForegroundColor Green
+
+    if ($Simulate) {
+        Write-Host "SIMULATION - the group was not changed. Run again with -Simulate `$false to apply." -ForegroundColor Yellow
+        return
+    }
+
+    Write-Step "Updating the devices group..."
+    $errors = 0
+    foreach ($oid in $toAdd) {
+        try {
+            $body = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$oid" } | ConvertTo-Json
+            Invoke-GraphRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/groups/$($target.id)/members/`$ref" -Body $body | Out-Null
+        } catch {
+            if ("$($_.Exception.Message)" -notmatch 'already exist') { $errors++; Write-Host "  Add failed $oid : $($_.Exception.Message)" -ForegroundColor Red }
+        }
+    }
+    foreach ($oid in $toRemove) {
+        try {
+            Invoke-GraphRetry -Method DELETE -Uri "https://graph.microsoft.com/v1.0/groups/$($target.id)/members/$oid/`$ref" | Out-Null
+        } catch { $errors++; Write-Host "  Remove failed $oid : $($_.Exception.Message)" -ForegroundColor Red }
+    }
+    Write-Host ("Group updated: +{0} / -{1} | errors: {2}" -f $toAdd.Count, $toRemove.Count, $errors) -ForegroundColor $(if ($errors) { "Yellow" } else { "Green" })
+    Write-Step "Finished."
+
 }
-Write-Progress -Activity "Checking devices" -Completed
 
-# ---- 4) Group membership ----
-$members = @{}
-foreach ($m in (Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups/$($target.id)/members/microsoft.graph.device?`$select=id,displayName&`$top=999")) {
-    $members["$($m.id)"] = $m.displayName
-}
-$wanted = @{}
-foreach ($k in $entraIds.Keys) { $wanted[$entraIds[$k]] = $true }
-
-$toAdd    = @($wanted.Keys | Where-Object { -not $members.ContainsKey($_) })
-$toRemove = if ($RemoveStale) { @($members.Keys | Where-Object { -not $wanted.ContainsKey($_) }) } else { @() }
-
-foreach ($k in $devices.Keys) {
-    $x = $devices[$k]; $d = $x.Device
-    $oid = $entraIds[$k]
-    $action = if (-not $oid) { "NO ENTRA OBJECT" } elseif ($toAdd -contains $oid) { "ADD" } else { "already member" }
-    $rows.Add([pscustomobject]@{
-        ListedAs      = ($x.Users -join "; ")
-        User          = ($x.Users -join "; ")
-        Device        = $d.deviceName
-        Source        = (@($x.Sources.Keys | Sort-Object) -join "+")
-        LastSync      = $(try { ([datetime]$d.lastSyncDateTime).ToString("yyyy-MM-dd") } catch { "" })
-        LastLogon     = $(if ($x.LastLogon) { $x.LastLogon.ToString("yyyy-MM-dd") } else { "" })
-        AdobeApps     = $x.Apps
-        EntraObjectId = $oid
-        Action        = $action
-    })
-}
-foreach ($oid in $toRemove) {
-    $rows.Add([pscustomobject]@{ ListedAs = ""; User = ""; Device = $members[$oid]; Source = "no listed user"; LastSync = ""; LastLogon = ""; AdobeApps = ""; EntraObjectId = $oid; Action = "REMOVE" })
-}
-
-# ---- 5) Output ----
-New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
-$csv = Join-Path $OutputFolder ("LicensedDevices_{0}.csv" -f (Get-Date -Format "HHmmss"))
-$rows | Export-Csv -Path $csv -NoTypeInformation -Encoding UTF8 -Delimiter ';'
-
-$rows | Where-Object { $_.Device } | Sort-Object User, Device |
-    Format-Table User, Device, Source, LastSync, AdobeApps, Action -AutoSize | Out-Host
-Write-Host ("Devices found: {0} | to add: {1} | to remove: {2} | users not found: {3}" -f `
-    $devices.Count, $toAdd.Count, $toRemove.Count, ($entries.Count - $users.Count)) -ForegroundColor Cyan
-Write-Host "CSV: $csv" -ForegroundColor Green
-
-if ($Simulate) {
-    Write-Host "SIMULATION - the group was not changed. Run again with -Simulate `$false to apply." -ForegroundColor Yellow
+# =====================================================================
+#  Entry point: parameters -> one run | no -Group -> menu
+# =====================================================================
+if ($Group) {
+    Invoke-LicensedSync
     return
 }
 
-$errors = 0
-foreach ($oid in $toAdd) {
+$settingsPath = Join-Path $PSScriptRoot "licensing.settings.json"
+function Save-MenuSettings {
+    @{ UsersGroup = $script:UsersGroup; Group = $script:Group; IncludeLoggedOn = $script:IncludeLoggedOn
+       LoggedOnDays = $script:LoggedOnDays; RemoveStale = $script:RemoveStale } |
+        ConvertTo-Json | Set-Content -Path $settingsPath -Encoding UTF8
+}
+if (Test-Path $settingsPath) {
     try {
-        $body = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$oid" } | ConvertTo-Json
-        Invoke-GraphRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/groups/$($target.id)/members/`$ref" -Body $body | Out-Null
-    } catch {
-        if ("$($_.Exception.Message)" -notmatch 'already exist') { $errors++; Write-Host "  Add failed $oid : $($_.Exception.Message)" -ForegroundColor Red }
+        $saved = Get-Content -Path $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $UsersGroup -and $saved.UsersGroup) { $UsersGroup = $saved.UsersGroup }
+        if ($saved.Group)                            { $Group = $saved.Group }
+        if ($null -ne $saved.IncludeLoggedOn)        { $IncludeLoggedOn = [bool]$saved.IncludeLoggedOn }
+        if ($saved.LoggedOnDays)                     { $LoggedOnDays = [int]$saved.LoggedOnDays }
+        if ($null -ne $saved.RemoveStale)            { $RemoveStale = [bool]$saved.RemoveStale }
+    } catch { Write-Host "Unable to read $settingsPath - starting with defaults." -ForegroundColor Yellow }
+}
+
+while ($true) {
+    $fileInfo = if (Test-Path $UsersFile) {
+        $n = @(Get-Content -Path $UsersFile -Encoding UTF8 | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') }).Count
+        "$n user(s) - $UsersFile"
+    } else { "not found (optional with a users group)" }
+
+    Write-Host ""
+    Write-Host "==================== Adobe Acrobat - licensed devices ====================" -ForegroundColor Cyan
+    Write-Host ("  Users group   : {0}" -f $(if ($UsersGroup) { $UsersGroup } else { "(not set - file only)" }))
+    Write-Host ("  Devices group : {0}" -f $(if ($Group) { $Group } else { "(not set)" }))
+    Write-Host ("  Users file    : {0}" -f $fileInfo)
+    Write-Host ("  Sign-ins      : {0}" -f $(if ($IncludeLoggedOn) { "yes, last $LoggedOnDays days" } else { "no (primary user only)" }))
+    Write-Host ("  Remove stale  : {0}" -f $(if ($RemoveStale) { "yes" } else { "no" }))
+    Write-Host "--------------------------------------------------------------------------"
+    Write-Host "[1] Simulate (nothing is changed)"
+    Write-Host "[2] Apply (adds users from the file to the users group, updates the devices group)"
+    Write-Host "[3] Set the users group"
+    Write-Host "[4] Set the devices group"
+    Write-Host "[5] Options (sign-ins, days, remove stale)"
+    Write-Host "[6] Open the last CSV"
+    Write-Host "[0] Exit"
+    $op = Read-Host "Option"
+
+    switch ($op) {
+        '1' {
+            if (-not $Group) { Write-Host "Set the devices group first (option 4)." -ForegroundColor Red; break }
+            $Simulate = $true
+            try { Invoke-LicensedSync } catch { Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red }
+        }
+        '2' {
+            if (-not $Group) { Write-Host "Set the devices group first (option 4)." -ForegroundColor Red; break }
+            $what = "update the devices group '$Group'"
+            if ($UsersGroup -and (Test-Path $UsersFile)) { $what = "add the file users to '$UsersGroup' and $what" }
+            if ($RemoveStale) { $what += " (also REMOVING devices no listed user uses)" }
+            Write-Host "This will $what." -ForegroundColor Yellow
+            if ((Read-Host "Type YES to confirm") -cne 'YES') { Write-Host "Cancelled."; break }
+            $Simulate = $false
+            try { Invoke-LicensedSync } catch { Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red }
+            $Simulate = $true
+        }
+        '3' {
+            $v = (Read-Host "Users group name or ObjectId (Enter = keep, - = none)").Trim()
+            if ($v -eq '-') { $UsersGroup = "" } elseif ($v) { $UsersGroup = $v }
+            Save-MenuSettings
+        }
+        '4' {
+            $v = (Read-Host "Devices group name or ObjectId (Enter = keep)").Trim()
+            if ($v) { $Group = $v }
+            Save-MenuSettings
+        }
+        '5' {
+            $v = (Read-Host "Include recent sign-ins? (Y/N, Enter = keep)").Trim()
+            if ($v -match '^[YySs]') { $IncludeLoggedOn = $true } elseif ($v -match '^[Nn]') { $IncludeLoggedOn = $false }
+            $v = (Read-Host "Sign-in window in days [$LoggedOnDays]").Trim()
+            if ($v -match '^\d+$') { $LoggedOnDays = [int]$v }
+            $v = (Read-Host "Remove devices no listed user uses anymore? (Y/N, Enter = keep)").Trim()
+            if ($v -match '^[YySs]') { $RemoveStale = $true } elseif ($v -match '^[Nn]') { $RemoveStale = $false }
+            Save-MenuSettings
+        }
+        '6' {
+            if ($script:LastCsv -and (Test-Path $script:LastCsv)) { Invoke-Item $script:LastCsv }
+            else { Write-Host "No CSV generated in this session yet." -ForegroundColor Yellow }
+        }
+        '0' { return }
+        default { Write-Host "Invalid option." -ForegroundColor Yellow }
     }
 }
-foreach ($oid in $toRemove) {
-    try {
-        Invoke-GraphRetry -Method DELETE -Uri "https://graph.microsoft.com/v1.0/groups/$($target.id)/members/$oid/`$ref" | Out-Null
-    } catch { $errors++; Write-Host "  Remove failed $oid : $($_.Exception.Message)" -ForegroundColor Red }
-}
-Write-Host ("Group updated: +{0} / -{1} | errors: {2}" -f $toAdd.Count, $toRemove.Count, $errors) -ForegroundColor $(if ($errors) { "Yellow" } else { "Green" })

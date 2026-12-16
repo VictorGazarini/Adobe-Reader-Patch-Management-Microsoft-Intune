@@ -14,6 +14,37 @@ Script: [`licensing/Sync-AdobeLicensedDevices.ps1`](../licensing/Sync-AdobeLicen
 
 Simulation by default.
 
+## Interactive menu
+
+Run the script without `-Group` to open a small menu:
+
+```powershell
+.\licensing\Sync-AdobeLicensedDevices.ps1
+```
+
+```
+==================== Adobe Acrobat - licensed devices ====================
+  Users group   : <users group>
+  Devices group : <devices group>
+  Users file    : 30 user(s) - ...\licensing\licensed-users.txt
+  Sign-ins      : yes, last 30 days
+  Remove stale  : no
+--------------------------------------------------------------------------
+[1] Simulate (nothing is changed)
+[2] Apply (adds users from the file to the users group, updates the devices group)
+[3] Set the users group
+[4] Set the devices group
+[5] Options (sign-ins, days, remove stale)
+[6] Open the last CSV
+[0] Exit
+```
+
+- Every step prints the elapsed time (`[hh:mm:ss] step`).
+- **Apply** asks for `YES`.
+- Groups and options are remembered in `licensing\licensing.settings.json` (not versioned).
+
+## Parameters
+
 ```powershell
 # review (users from a user group)
 .\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<licensed users group>" -Group "<licensed devices group>"

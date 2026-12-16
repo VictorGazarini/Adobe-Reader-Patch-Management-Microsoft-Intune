@@ -70,11 +70,12 @@ if (-not $OutputFolder) { $OutputFolder = Join-Path $ProjectRoot ("reports\" + (
 # =====================================================================
 function Invoke-GraphRetry {
     # One request; waits and retries on throttling / transient errors
-    param([Parameter(Mandatory)] [string]$Uri, [string]$Method = "GET", [string]$Body, [int]$MaxAttempts = 6)
+    param([Parameter(Mandatory)] [string]$Uri, [string]$Method = "GET", [string]$Body, [hashtable]$Headers, [int]$MaxAttempts = 6)
     for ($attempt = 1; ; $attempt++) {
         try {
             $p = @{ Method = $Method; Uri = $Uri; OutputType = "HashTable" }
             if ($Body) { $p.Body = $Body; $p.ContentType = "application/json" }
+            if ($Headers) { $p.Headers = $Headers }
             return Invoke-MgGraphRequest @p
         } catch {
             $msg = "$($_.Exception.Message)"
@@ -129,24 +130,65 @@ function Get-TargetGroup {
     $g
 }
 
-function Resolve-LicensedUser {
-    # UPN, UPN prefix or mailNickname -> Entra user (or $null)
-    param([Parameter(Mandatory)] [string]$Entry)
-    $sel = "`$select=id,userPrincipalName,displayName"
-    if ($Entry -match '@') {
-        try { return Invoke-GraphRetry -Uri "https://graph.microsoft.com/v1.0/users/$([uri]::EscapeDataString($Entry))?$sel" }
-        catch { return $null }
-    }
-    $e = $Entry -replace "'", "''"
-    $found = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/users?`$filter=startswith(userPrincipalName,'$e@')&$sel")
-    if ($found.Count -eq 0) {
-        $found = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/users?`$filter=mailNickname eq '$e'&$sel")
-    }
-    if ($found.Count -gt 1) {
-        Write-Host "  '$Entry' matches more than one user ($(@($found | ForEach-Object { $_.userPrincipalName }) -join ', ')). Use the full UPN." -ForegroundColor Yellow
+function Find-Users {
+    # One user query; returns the matches ($null on error, with the reason in $script:LookupError)
+    param([Parameter(Mandatory)] [string]$Filter, [switch]$Advanced)
+    $sel = "id,userPrincipalName,displayName,mail"
+    $uri = "https://graph.microsoft.com/v1.0/users?`$filter=$([uri]::EscapeDataString($Filter))&`$select=$sel"
+    $h = $null
+    if ($Advanced) { $uri += "&`$count=true"; $h = @{ ConsistencyLevel = "eventual" } }
+    try {
+        $r = Invoke-GraphRetry -Uri $uri -Headers $h
+        return ,@($r.value)
+    } catch {
+        $script:LookupError = "$($_.Exception.Message)"
         return $null
     }
-    if ($found.Count -eq 1) { return $found[0] }
+}
+
+function Resolve-LicensedUser {
+    # Accepts what the license team usually has: UPN, e-mail, alias, login or display name.
+    # Tries, in order, until exactly one user matches:
+    #   with "@": UPN -> mail -> proxyAddresses (aliases) -> otherMails
+    #   without : UPN prefix -> mailNickname -> onPremisesSamAccountName -> displayName
+    # Returns @{ User; By } or $null (the reason is written on screen).
+    param([Parameter(Mandatory)] [string]$Entry)
+    $v = ($Entry -replace '[​-‍﻿]', '').Trim()   # invisible characters from Excel / Teams copies
+    $q = $v -replace "'", "''"
+    $script:LookupError = $null
+
+    if ($v -match '@') {
+        try {
+            $u = Invoke-GraphRetry -Uri "https://graph.microsoft.com/v1.0/users/$([uri]::EscapeDataString($v))?`$select=id,userPrincipalName,displayName,mail"
+            if ($u) { return @{ User = $u; By = "UPN" } }
+        } catch {
+            if ("$($_.Exception.Message)" -notmatch '404|NotFound|does not exist') { $script:LookupError = "$($_.Exception.Message)" }
+        }
+        $tries = @(
+            @{ By = "mail";           F = "mail eq '$q'";                         A = $false },
+            @{ By = "proxyAddresses"; F = "proxyAddresses/any(p:p eq 'smtp:$q')"; A = $true  },
+            @{ By = "otherMails";     F = "otherMails/any(m:m eq '$q')";          A = $true  }
+        )
+    } else {
+        $tries = @(
+            @{ By = "UPN prefix";               F = "startswith(userPrincipalName,'$q@')"; A = $false },
+            @{ By = "mailNickname";             F = "mailNickname eq '$q'";                A = $false },
+            @{ By = "onPremisesSamAccountName"; F = "onPremisesSamAccountName eq '$q'";    A = $true  },
+            @{ By = "displayName";              F = "displayName eq '$q'";                 A = $false }
+        )
+    }
+
+    foreach ($t in $tries) {
+        $found = Find-Users -Filter $t.F -Advanced:$t.A
+        if ($null -eq $found) { continue }
+        if ($found.Count -eq 1) { return @{ User = $found[0]; By = $t.By } }
+        if ($found.Count -gt 1) {
+            Write-Host "  '$v' matches $($found.Count) users by $($t.By): $(@($found | ForEach-Object { $_.userPrincipalName }) -join ', '). Use the UPN." -ForegroundColor Yellow
+            return $null
+        }
+    }
+    $why = if ($script:LookupError) { " (last error: $script:LookupError)" } else { " (no match by: $(@($tries | ForEach-Object { $_.By }) -join ', '))" }
+    Write-Host "  User not found: '$v'$why" -ForegroundColor Yellow
     $null
 }
 
@@ -188,11 +230,11 @@ function Invoke-LicensedSync {
         # file lines -> users (adds a "not found" row for each miss)
         $resolved = @{}
         foreach ($e in $entries) {
-            $u = Resolve-LicensedUser -Entry $e
-            if ($u) {
-                $resolved["$($u.id)"] = $u
+            $m = Resolve-LicensedUser -Entry $e
+            if ($m) {
+                $resolved["$($m.User.id)"] = $m.User
+                if ($m.By -ne "UPN") { Write-Host "  $e -> $($m.User.userPrincipalName) (found by $($m.By))" -ForegroundColor DarkGray }
             } else {
-                Write-Host "  User not found: $e" -ForegroundColor Yellow
                 $rows.Add([pscustomobject]@{ ListedAs = $e; User = ""; Device = ""; Source = "USER NOT FOUND"; LastSync = ""; LastLogon = ""; AdobeApps = ""; EntraObjectId = ""; Action = "" })
             }
         }
@@ -289,6 +331,15 @@ function Invoke-LicensedSync {
         }
     }
 
+    # licensed users with no device found are NOT protected: report them
+    $covered = @{}
+    foreach ($x in $devices.Values) { foreach ($upn in $x.Users) { $covered[$upn] = $true } }
+    $noDevice = @($users.Values | Where-Object { -not $covered.ContainsKey("$($_.userPrincipalName)") })
+    foreach ($u in $noDevice) {
+        Write-Host "  No Windows device found for $($u.userPrincipalName) (not protected)" -ForegroundColor Yellow
+        $rows.Add([pscustomobject]@{ ListedAs = $u.userPrincipalName; User = $u.userPrincipalName; Device = ""; Source = "NO DEVICE FOUND"; LastSync = ""; LastLogon = ""; AdobeApps = ""; EntraObjectId = ""; Action = "" })
+    }
+
     # ---- 3) Entra object + Adobe products of each device ----
     Write-Step "Checking each device (Entra object and Adobe products)..."
     $entraIds = @{}     # Intune id -> Entra object id
@@ -351,8 +402,8 @@ function Invoke-LicensedSync {
 
     $rows | Where-Object { $_.Device } | Sort-Object User, Device |
         Format-Table User, Device, Source, LastSync, AdobeApps, Action -AutoSize | Out-Host
-    Write-Host ("Devices found: {0} | to add: {1} | to remove: {2} | users not found: {3}" -f `
-        $devices.Count, $toAdd.Count, $toRemove.Count, ($entries.Count - $users.Count)) -ForegroundColor Cyan
+    Write-Host ("Users: {0} | without device: {1} | not found: {2} | devices found: {3} | to add: {4} | to remove: {5}" -f `
+        $users.Count, $noDevice.Count, @($rows | Where-Object { $_.Source -eq 'USER NOT FOUND' }).Count, $devices.Count, $toAdd.Count, $toRemove.Count) -ForegroundColor Cyan
     Write-Host "CSV: $csv" -ForegroundColor Green
 
     if ($Simulate) {

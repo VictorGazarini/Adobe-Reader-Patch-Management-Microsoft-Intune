@@ -456,6 +456,8 @@ function Invoke-LicensedSync {
 #  Entry point: parameters -> one run | no -Group -> menu
 # =====================================================================
 if ($Group) {
+    Write-Host "Sign in to Microsoft Graph (choose the account)..." -ForegroundColor Cyan
+    Connect-LicensingGraph -Force -Write:(-not $Simulate)
     Invoke-LicensedSync
     return
 }
@@ -470,7 +472,6 @@ if (Test-Path $settingsPath) {
         if ($null -ne $saved.IncludeLoggedOn) { $IncludeLoggedOn = [bool]$saved.IncludeLoggedOn }
         if ($saved.LoggedOnDays)              { $LoggedOnDays = [int]$saved.LoggedOnDays }
         if ($null -ne $saved.RemoveStale)     { $RemoveStale = [bool]$saved.RemoveStale }
-        if (-not $TenantId -and $saved.LastTenant) { $TenantId = "$($saved.LastTenant)" }
         if ($saved.Tenants) {
             foreach ($t in $saved.Tenants.PSObject.Properties) {
                 $script:TenantGroups[$t.Name] = @{ UsersGroup = "$($t.Value.UsersGroup)"; Group = "$($t.Value.Group)" }
@@ -533,8 +534,11 @@ function Read-GroupId {
     }
 }
 
+# Always sign in at start: Connect-MgGraph shows the native account picker
+# (accounts already signed in on this machine), so you choose the account / tenant
+Write-Host "Sign in to Microsoft Graph (choose the account)..." -ForegroundColor Cyan
 try {
-    Connect-LicensingGraph
+    Connect-LicensingGraph -Force
     Use-TenantGroups
     Save-MenuSettings
 } catch { Write-Host "Unable to connect to Graph: $($_.Exception.Message)" -ForegroundColor Red }

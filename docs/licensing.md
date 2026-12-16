@@ -6,7 +6,7 @@ Script: [`licensing/Sync-AdobeLicensedDevices.ps1`](../licensing/Sync-AdobeLicen
 
 ## How it works
 
-1. Reads the licensed users from `licensing\licensed-users.txt` (one per line: full UPN, UPN prefix or mailNickname; `#` = comment). Start from [`licensed-users.example.txt`](../licensing/licensed-users.example.txt). The real file is in `.gitignore`.
+1. Reads the licensed users from an Entra **user group** (`-UsersGroup`, recommended): the group is the source of truth, maintained by whoever manages the Adobe licenses, and nested groups are included. Without `-UsersGroup`, it reads `licensing\licensed-users.txt` (one per line: full UPN, UPN prefix or mailNickname; `#` = comment), starting from [`licensed-users.example.txt`](../licensing/licensed-users.example.txt). The real file is in `.gitignore`.
 2. For each user, finds the Windows devices in Intune where the user is the **primary user** and, by default, where the user **signed in** within the last 30 days (`usersLoggedOn`). The license follows the user, so every device they use is protected.
 3. Shows the Adobe products detected on each device (Acrobat x Reader) for review.
 4. Adds the missing devices to an **assigned** group. `-RemoveStale $true` also removes members no listed user uses anymore.
@@ -15,17 +15,23 @@ Script: [`licensing/Sync-AdobeLicensedDevices.ps1`](../licensing/Sync-AdobeLicen
 Simulation by default.
 
 ```powershell
-# review
-.\licensing\Sync-AdobeLicensedDevices.ps1 -Group "Adobe Acrobat - Licensed devices"
+# review (users from a user group)
+.\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<licensed users group>" -Group "<licensed devices group>"
 
 # apply
-.\licensing\Sync-AdobeLicensedDevices.ps1 -Group "<group ObjectId>" -Simulate $false
+.\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<licensed users group>" -Group "<licensed devices group>" -Simulate $false
+
+# users from licensed-users.txt instead of a group
+.\licensing\Sync-AdobeLicensedDevices.ps1 -Group "<licensed devices group>"
 ```
+
+The user group is only the **source**: it is never used as an exclusion. Intune does not evaluate user-to-device relationships, so a user group excluded from a device-group assignment may not be honored. The exclusion is always the **device** group this script builds.
 
 | Parameter | Default | |
 |---|---|---|
 | `-Group` | (required) | Name or ObjectId of an assigned, cloud-only device group |
-| `-UsersFile` | `licensed-users.txt` next to the script | |
+| `-UsersGroup` | `""` | Name or ObjectId of the user group with the licensed users (recommended) |
+| `-UsersFile` | `licensed-users.txt` next to the script | Used only without `-UsersGroup` |
 | `-Simulate` | `$true` | `$false` changes the group |
 | `-IncludeLoggedOn` | `$true` | Also devices where the user signed in recently |
 | `-LoggedOnDays` | `30` | |

@@ -4,10 +4,13 @@
     license, so they can be EXCLUDED from the Reader full package (which removes Acrobat).
 
 .DESCRIPTION
-    1. Reads the licensed users from a text file (one per line, next to this script):
-         user@company.com   full UPN
-         user               UPN prefix (matches "user@<any domain>") or mailNickname
-         # comment          ignored
+    1. Reads the licensed users from:
+         -UsersGroup   an Entra USER group (recommended: the group is the source of truth,
+                       maintained by whoever manages the Adobe licenses; nested groups included)
+         or, without -UsersGroup, a text file next to this script (one per line):
+           user@company.com   full UPN
+           user               UPN prefix (matches "user@<any domain>") or mailNickname
+           # comment          ignored
     2. For each user, finds their Windows devices in Intune:
          PrimaryUser  devices where the user is the primary user
          LoggedOn     devices where the user signed in within -LoggedOnDays
@@ -21,7 +24,11 @@
     Compatible with Windows PowerShell 5.1.
 
 .EXAMPLE
-    # Review only
+    # Review only, users from an Entra user group
+    .\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<licensed users group>" -Group "<licensed devices group>"
+
+.EXAMPLE
+    # Review only, users from licensed-users.txt
     .\licensing\Sync-AdobeLicensedDevices.ps1 -Group "Adobe Acrobat - Licensed devices"
 
 .EXAMPLE
@@ -31,7 +38,8 @@
 param(
     [Parameter(Mandatory)]
     [string]$Group,                          # name or ObjectId of the ASSIGNED device group
-    [string]$UsersFile    = "",              # "" = licensed-users.txt next to this script
+    [string]$UsersGroup   = "",              # name or ObjectId of the USER group with the licensed users
+    [string]$UsersFile    = "",              # used only without -UsersGroup. "" = licensed-users.txt next to this script
     [bool]$Simulate       = $true,           # $true = report only, no group change
     [bool]$IncludeLoggedOn = $true,          # $true = also devices where the user signed in recently
     [int]$LoggedOnDays    = 30,
@@ -82,6 +90,20 @@ function Invoke-GraphPaged {
     $items
 }
 
+function Get-GroupByValue {
+    # name or ObjectId -> group (no checks)
+    param([Parameter(Mandatory)] [string]$Value)
+    $sel = "`$select=id,displayName,groupTypes,onPremisesSyncEnabled"
+    if ($Value -match '^[0-9a-fA-F-]{36}$') {
+        return Invoke-GraphRetry -Uri "https://graph.microsoft.com/v1.0/groups/$Value`?$sel"
+    }
+    $name = $Value -replace "'", "''"
+    $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups?`$filter=displayName eq '$name'&$sel")
+    if ($list.Count -eq 0) { throw "Group '$Value' not found." }
+    if ($list.Count -gt 1) { throw "More than one group named '$Value'. Use the ObjectId." }
+    $list[0]
+}
+
 function Get-TargetGroup {
     param([Parameter(Mandatory)] [string]$Value)
     $sel = "`$select=id,displayName,groupTypes,onPremisesSyncEnabled"
@@ -123,13 +145,16 @@ function Resolve-LicensedUser {
 # =====================================================================
 #  Execution
 # =====================================================================
-if (-not (Test-Path $UsersFile)) {
-    throw "Users file not found: $UsersFile`nCreate it with one user per line (see licensed-users.example.txt)."
+$entries = @()
+if (-not $UsersGroup) {
+    if (-not (Test-Path $UsersFile)) {
+        throw "Users file not found: $UsersFile`nUse -UsersGroup, or create the file with one user per line (see licensed-users.example.txt)."
+    }
+    $entries = @(Get-Content -Path $UsersFile -Encoding UTF8 |
+        ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') } | Select-Object -Unique)
+    if (-not $entries) { throw "No users in $UsersFile." }
+    Write-Host "Licensed users listed in the file: $($entries.Count)" -ForegroundColor Cyan
 }
-$entries = @(Get-Content -Path $UsersFile -Encoding UTF8 |
-    ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') } | Select-Object -Unique)
-if (-not $entries) { throw "No users in $UsersFile." }
-Write-Host "Licensed users listed: $($entries.Count)" -ForegroundColor Cyan
 
 $scopes = @("User.Read.All", "DeviceManagementManagedDevices.Read.All", "Device.Read.All",
             $(if ($Simulate) { "GroupMember.Read.All" } else { "GroupMember.ReadWrite.All" }))
@@ -143,7 +168,16 @@ Write-Host "Target group: $($target.displayName) ($($target.id))" -ForegroundCol
 # ---- 1) Users ----
 $users = @{}      # userId -> user
 $rows  = [System.Collections.Generic.List[object]]::new()
-foreach ($e in $entries) {
+if ($UsersGroup) {
+    $src = Get-GroupByValue -Value $UsersGroup
+    Write-Host "Licensed users group: $($src.displayName) ($($src.id))" -ForegroundColor Cyan
+    if ($src.id -eq $target.id) { throw "-UsersGroup and -Group must be different groups (users group x devices group)." }
+    $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups/$($src.id)/transitiveMembers/microsoft.graph.user?`$select=id,userPrincipalName,displayName&`$top=999" -Activity "Licensed users")
+    foreach ($u in $list) { $users["$($u.id)"] = $u }
+    if ($users.Count -eq 0) { throw "The group '$($src.displayName)' has no users." }
+    $entries = @($users.Values | ForEach-Object { $_.userPrincipalName })
+}
+foreach ($e in $(if ($UsersGroup) { @() } else { $entries })) {
     $u = Resolve-LicensedUser -Entry $e
     if ($u) {
         $users[$u.id] = $u
@@ -153,6 +187,7 @@ foreach ($e in $entries) {
     }
 }
 Write-Host "Users resolved: $($users.Count) of $($entries.Count)" -ForegroundColor Green
+if ($users.Count -eq 0) { throw "No licensed user resolved." }
 
 # ---- 2) Devices per user ----
 # key = Intune device id -> @{ Device; Users (list); Sources (set); LastLogon }

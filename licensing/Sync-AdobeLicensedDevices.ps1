@@ -4,10 +4,12 @@
     license, so they can be EXCLUDED from the Reader full package (which removes Acrobat).
 
 .DESCRIPTION
-    1. Reads the licensed users from:
-         -UsersGroup   an Entra USER group (recommended: the group is the source of truth,
-                       maintained by whoever manages the Adobe licenses; nested groups included)
-         or, without -UsersGroup, a text file next to this script (one per line):
+    1. Licensed users:
+         -UsersGroup   an Entra USER group, the source of truth (nested groups included).
+                       If licensed-users.txt exists, its users are ADDED to this group first
+                       (only added, never removed), then the group members are used.
+         Without -UsersGroup, only the text file is used.
+         Text file (next to this script, one per line):
            user@company.com   full UPN
            user               UPN prefix (matches "user@<any domain>") or mailNickname
            # comment          ignored
@@ -146,15 +148,14 @@ function Resolve-LicensedUser {
 #  Execution
 # =====================================================================
 $entries = @()
-if (-not $UsersGroup) {
-    if (-not (Test-Path $UsersFile)) {
-        throw "Users file not found: $UsersFile`nUse -UsersGroup, or create the file with one user per line (see licensed-users.example.txt)."
-    }
+if (Test-Path $UsersFile) {
     $entries = @(Get-Content -Path $UsersFile -Encoding UTF8 |
         ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') } | Select-Object -Unique)
-    if (-not $entries) { throw "No users in $UsersFile." }
-    Write-Host "Licensed users listed in the file: $($entries.Count)" -ForegroundColor Cyan
+    Write-Host "Users listed in the file: $($entries.Count) ($UsersFile)" -ForegroundColor Cyan
+} elseif (-not $UsersGroup) {
+    throw "Users file not found: $UsersFile`nUse -UsersGroup, or create the file with one user per line (see licensed-users.example.txt)."
 }
+if (-not $UsersGroup -and -not $entries) { throw "No users in $UsersFile." }
 
 $scopes = @("User.Read.All", "DeviceManagementManagedDevices.Read.All", "Device.Read.All",
             $(if ($Simulate) { "GroupMember.Read.All" } else { "GroupMember.ReadWrite.All" }))
@@ -168,23 +169,63 @@ Write-Host "Target group: $($target.displayName) ($($target.id))" -ForegroundCol
 # ---- 1) Users ----
 $users = @{}      # userId -> user
 $rows  = [System.Collections.Generic.List[object]]::new()
+function Resolve-FileEntries {
+    # file lines -> users (adds a "not found" row for each miss)
+    $resolved = @{}
+    foreach ($e in $entries) {
+        $u = Resolve-LicensedUser -Entry $e
+        if ($u) {
+            $resolved["$($u.id)"] = $u
+        } else {
+            Write-Host "  User not found: $e" -ForegroundColor Yellow
+            $rows.Add([pscustomobject]@{ ListedAs = $e; User = ""; Device = ""; Source = "USER NOT FOUND"; LastSync = ""; LastLogon = ""; AdobeApps = ""; EntraObjectId = ""; Action = "" })
+        }
+    }
+    $resolved
+}
+
 if ($UsersGroup) {
     $src = Get-GroupByValue -Value $UsersGroup
     Write-Host "Licensed users group: $($src.displayName) ($($src.id))" -ForegroundColor Cyan
     if ($src.id -eq $target.id) { throw "-UsersGroup and -Group must be different groups (users group x devices group)." }
+
+    # current members (source of truth)
     $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups/$($src.id)/transitiveMembers/microsoft.graph.user?`$select=id,userPrincipalName,displayName&`$top=999" -Activity "Licensed users")
     foreach ($u in $list) { $users["$($u.id)"] = $u }
-    if ($users.Count -eq 0) { throw "The group '$($src.displayName)' has no users." }
-    $entries = @($users.Values | ForEach-Object { $_.userPrincipalName })
-}
-foreach ($e in $(if ($UsersGroup) { @() } else { $entries })) {
-    $u = Resolve-LicensedUser -Entry $e
-    if ($u) {
-        $users[$u.id] = $u
-    } else {
-        Write-Host "  User not found: $e" -ForegroundColor Yellow
-        $rows.Add([pscustomobject]@{ ListedAs = $e; User = ""; Device = ""; Source = "USER NOT FOUND"; LastSync = ""; LastLogon = ""; AdobeApps = ""; EntraObjectId = ""; Action = "" })
+    Write-Host "Users already in the group: $($users.Count)"
+
+    # 1a) file -> user group (add only)
+    if ($entries) {
+        $fromFile = Resolve-FileEntries
+        $newUsers = @($fromFile.Values | Where-Object { -not $users.ContainsKey("$($_.id)") })
+        if ($newUsers) {
+            Write-Host "Users from the file NOT in the group yet: $($newUsers.Count)" -ForegroundColor Cyan
+            $newUsers | ForEach-Object { Write-Host "  + $($_.userPrincipalName)" }
+            if ($Simulate) {
+                Write-Host "  (simulation: they would be added to '$($src.displayName)')" -ForegroundColor Yellow
+            } else {
+                if ($src.groupTypes -contains 'DynamicMembership') { throw "Users group '$($src.displayName)' is dynamic: users cannot be added to it." }
+                if ($src.onPremisesSyncEnabled) { throw "Users group '$($src.displayName)' is synced from AD: add the users there." }
+                foreach ($u in $newUsers) {
+                    try {
+                        $body = @{ "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$($u.id)" } | ConvertTo-Json
+                        Invoke-GraphRetry -Method POST -Uri "https://graph.microsoft.com/v1.0/groups/$($src.id)/members/`$ref" -Body $body | Out-Null
+                        Write-Host "  Added to the users group: $($u.userPrincipalName)" -ForegroundColor Green
+                    } catch {
+                        if ("$($_.Exception.Message)" -notmatch 'already exist') { Write-Host "  Failed to add $($u.userPrincipalName): $($_.Exception.Message)" -ForegroundColor Red }
+                    }
+                }
+            }
+            # the devices of these users are included in this run too (also in simulation)
+            foreach ($u in $newUsers) { $users["$($u.id)"] = $u }
+        } else {
+            Write-Host "All users from the file are already in the group." -ForegroundColor Green
+        }
     }
+    if ($users.Count -eq 0) { throw "The group '$($src.displayName)' has no users and the file added none." }
+    $entries = @($users.Values | ForEach-Object { $_.userPrincipalName })
+} else {
+    $users = Resolve-FileEntries
 }
 Write-Host "Users resolved: $($users.Count) of $($entries.Count)" -ForegroundColor Green
 if ($users.Count -eq 0) { throw "No licensed user resolved." }

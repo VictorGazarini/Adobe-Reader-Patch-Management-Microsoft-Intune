@@ -6,7 +6,7 @@ Script: [`licensing/Sync-AdobeLicensedDevices.ps1`](../licensing/Sync-AdobeLicen
 
 ## How it works
 
-1. Reads the licensed users from an Entra **user group** (`-UsersGroup`, recommended): the group is the source of truth, maintained by whoever manages the Adobe licenses, and nested groups are included. Without `-UsersGroup`, it reads `licensing\licensed-users.txt` (one per line: full UPN, UPN prefix or mailNickname; `#` = comment), starting from [`licensed-users.example.txt`](../licensing/licensed-users.example.txt). The real file is in `.gitignore`.
+1. Licensed users. With `-UsersGroup` (recommended), an Entra **user group** is the source of truth (nested groups included). If `licensing\licensed-users.txt` exists, its users are **added** to that group first (only added, never removed), then the group members are used. Without `-UsersGroup`, only the file is used. File format: one per line, full UPN, UPN prefix or mailNickname; `#` = comment. Start from [`licensed-users.example.txt`](../licensing/licensed-users.example.txt); the real file is in `.gitignore`.
 2. For each user, finds the Windows devices in Intune where the user is the **primary user** and, by default, where the user **signed in** within the last 30 days (`usersLoggedOn`). The license follows the user, so every device they use is protected.
 3. Shows the Adobe products detected on each device (Acrobat x Reader) for review.
 4. Adds the missing devices to an **assigned** group. `-RemoveStale $true` also removes members no listed user uses anymore.

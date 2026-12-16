@@ -33,19 +33,19 @@
 
 .EXAMPLE
     # Review only, users from an Entra user group
-    .\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<licensed users group>" -Group "<licensed devices group>"
+    .\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<users group ObjectId>" -Group "<devices group ObjectId>"
 
 .EXAMPLE
     # Review only, users from licensed-users.txt
-    .\licensing\Sync-AdobeLicensedDevices.ps1 -Group "Adobe Acrobat - Licensed devices"
+    .\licensing\Sync-AdobeLicensedDevices.ps1 -Group "<devices group ObjectId>"
 
 .EXAMPLE
     # Apply
     .\licensing\Sync-AdobeLicensedDevices.ps1 -Group "<group ObjectId>" -Simulate $false
 #>
 param(
-    [string]$Group        = "",              # name or ObjectId of the ASSIGNED device group ("" = menu)
-    [string]$UsersGroup   = "",              # name or ObjectId of the USER group with the licensed users
+    [string]$Group        = "",              # ObjectId of the ASSIGNED device group ("" = menu)
+    [string]$UsersGroup   = "",              # ObjectId of the USER group with the licensed users
     [string]$UsersFile    = "",              # used only without -UsersGroup. "" = licensed-users.txt next to this script
     [bool]$Simulate       = $true,           # $true = report only, no group change
     [bool]$IncludeLoggedOn = $true,          # $true = also devices where the user signed in recently
@@ -103,32 +103,27 @@ function Invoke-GraphPaged {
     $items
 }
 
+function Test-GroupId {
+    param([string]$Value)
+    $Value -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+}
+
 function Get-GroupByValue {
-    # name or ObjectId -> group (no checks)
+    # ObjectId -> group (groups are always referenced by ObjectId)
     param([Parameter(Mandatory)] [string]$Value)
-    $sel = "`$select=id,displayName,groupTypes,onPremisesSyncEnabled"
-    if ($Value -match '^[0-9a-fA-F-]{36}$') {
-        return Invoke-GraphRetry -Uri "https://graph.microsoft.com/v1.0/groups/$Value`?$sel"
+    $Value = $Value.Trim()
+    if (-not (Test-GroupId $Value)) { throw "'$Value' is not a group ObjectId. Copy the Object ID from the group overview in Entra." }
+    try {
+        Invoke-GraphRetry -Uri "https://graph.microsoft.com/v1.0/groups/$Value`?`$select=id,displayName,groupTypes,onPremisesSyncEnabled"
+    } catch {
+        throw "Group $Value not found or not readable: $($_.Exception.Message)"
     }
-    $name = $Value -replace "'", "''"
-    $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups?`$filter=displayName eq '$name'&$sel")
-    if ($list.Count -eq 0) { throw "Group '$Value' not found." }
-    if ($list.Count -gt 1) { throw "More than one group named '$Value'. Use the ObjectId." }
-    $list[0]
 }
 
 function Get-TargetGroup {
+    # ObjectId -> group that the script can write to (assigned, cloud-only)
     param([Parameter(Mandatory)] [string]$Value)
-    $sel = "`$select=id,displayName,groupTypes,onPremisesSyncEnabled"
-    if ($Value -match '^[0-9a-fA-F-]{36}$') {
-        $g = Invoke-GraphRetry -Uri "https://graph.microsoft.com/v1.0/groups/$Value`?$sel"
-    } else {
-        $name = $Value -replace "'", "''"
-        $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/groups?`$filter=displayName eq '$name'&$sel")
-        if ($list.Count -eq 0) { throw "Group '$Value' not found." }
-        if ($list.Count -gt 1) { throw "More than one group named '$Value'. Use the ObjectId." }
-        $g = $list[0]
-    }
+    $g = Get-GroupByValue -Value $Value
     if ($g.groupTypes -contains 'DynamicMembership') { throw "Group '$($g.displayName)' is dynamic. Use an ASSIGNED group." }
     if ($g.onPremisesSyncEnabled) { throw "Group '$($g.displayName)' is synced from AD and cannot be changed through Graph." }
     $g
@@ -158,6 +153,15 @@ function Resolve-LicensedUser {
 # =====================================================================
 #  Sync (one run with the current values of the parameters)
 # =====================================================================
+function Connect-Graph {
+    param([switch]$Write)
+    $scopes = @("User.Read.All", "DeviceManagementManagedDevices.Read.All", "Device.Read.All",
+                $(if ($Write) { "GroupMember.ReadWrite.All" } else { "GroupMember.Read.All" }))
+    $ctx = Get-MgContext
+    if (-not $ctx -or @($scopes | Where-Object { $ctx.Scopes -notcontains $_ })) { Connect-MgGraph -Scopes $scopes -NoWelcome }
+    Write-Host "Connected to Graph as $((Get-MgContext).Account)" -ForegroundColor Green
+}
+
 function Invoke-LicensedSync {
     $script:Clock.Restart()
     $entries = @()
@@ -170,11 +174,7 @@ function Invoke-LicensedSync {
     }
     if (-not $UsersGroup -and -not $entries) { throw "No users in $UsersFile." }
 
-    $scopes = @("User.Read.All", "DeviceManagementManagedDevices.Read.All", "Device.Read.All",
-                $(if ($Simulate) { "GroupMember.Read.All" } else { "GroupMember.ReadWrite.All" }))
-    $ctx = Get-MgContext
-    if (-not $ctx -or @($scopes | Where-Object { $ctx.Scopes -notcontains $_ })) { Connect-MgGraph -Scopes $scopes -NoWelcome }
-    Write-Host "Connected to Graph as $((Get-MgContext).Account)" -ForegroundColor Green
+    Connect-Graph -Write:(-not $Simulate)
 
     Write-Step "Checking the groups..."
     $target = Get-TargetGroup -Value $Group
@@ -397,13 +397,43 @@ function Save-MenuSettings {
 if (Test-Path $settingsPath) {
     try {
         $saved = Get-Content -Path $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not $UsersGroup -and $saved.UsersGroup) { $UsersGroup = $saved.UsersGroup }
-        if ($saved.Group)                            { $Group = $saved.Group }
+        if (-not $UsersGroup -and (Test-GroupId "$($saved.UsersGroup)")) { $UsersGroup = $saved.UsersGroup }
+        if (-not $Group -and (Test-GroupId "$($saved.Group)"))           { $Group = $saved.Group }
         if ($null -ne $saved.IncludeLoggedOn)        { $IncludeLoggedOn = [bool]$saved.IncludeLoggedOn }
         if ($saved.LoggedOnDays)                     { $LoggedOnDays = [int]$saved.LoggedOnDays }
         if ($null -ne $saved.RemoveStale)            { $RemoveStale = [bool]$saved.RemoveStale }
     } catch { Write-Host "Unable to read $settingsPath - starting with defaults." -ForegroundColor Yellow }
 }
+
+# group names shown next to the ObjectId
+$script:GroupNames = @{}
+function Get-GroupLabel {
+    param([string]$Id, [string]$Empty)
+    if (-not $Id) { return $Empty }
+    if (-not $script:GroupNames.ContainsKey($Id)) {
+        try { $script:GroupNames[$Id] = (Get-GroupByValue -Value $Id).displayName }
+        catch { $script:GroupNames[$Id] = "NOT FOUND" }
+    }
+    "$($script:GroupNames[$Id]) ($Id)"
+}
+function Read-GroupId {
+    param([string]$Prompt)
+    $v = (Read-Host $Prompt).Trim()
+    if (-not $v) { return $null }
+    if ($v -eq '-') { return '' }
+    if (-not (Test-GroupId $v)) { Write-Host "Invalid ObjectId. Copy the Object ID from the group overview in Entra." -ForegroundColor Red; return $null }
+    try {
+        $g = Get-GroupByValue -Value $v
+        $script:GroupNames[$v] = $g.displayName
+        Write-Host "Group found: $($g.displayName) ($v)" -ForegroundColor Green
+        return $v
+    } catch {
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        return $null
+    }
+}
+
+try { Connect-Graph } catch { Write-Host "Unable to connect to Graph: $($_.Exception.Message)" -ForegroundColor Red }
 
 while ($true) {
     $fileInfo = if (Test-Path $UsersFile) {
@@ -413,8 +443,8 @@ while ($true) {
 
     Write-Host ""
     Write-Host "==================== Adobe Acrobat - licensed devices ====================" -ForegroundColor Cyan
-    Write-Host ("  Users group   : {0}" -f $(if ($UsersGroup) { $UsersGroup } else { "(not set - file only)" }))
-    Write-Host ("  Devices group : {0}" -f $(if ($Group) { $Group } else { "(not set)" }))
+    Write-Host ("  Users group   : {0}" -f (Get-GroupLabel -Id $UsersGroup -Empty "(not set - file only)"))
+    Write-Host ("  Devices group : {0}" -f (Get-GroupLabel -Id $Group -Empty "(not set)"))
     Write-Host ("  Users file    : {0}" -f $fileInfo)
     Write-Host ("  Sign-ins      : {0}" -f $(if ($IncludeLoggedOn) { "yes, last $LoggedOnDays days" } else { "no (primary user only)" }))
     Write-Host ("  Remove stale  : {0}" -f $(if ($RemoveStale) { "yes" } else { "no" }))
@@ -436,8 +466,8 @@ while ($true) {
         }
         '2' {
             if (-not $Group) { Write-Host "Set the devices group first (option 4)." -ForegroundColor Red; break }
-            $what = "update the devices group '$Group'"
-            if ($UsersGroup -and (Test-Path $UsersFile)) { $what = "add the file users to '$UsersGroup' and $what" }
+            $what = "update the devices group '$(Get-GroupLabel -Id $Group)'"
+            if ($UsersGroup -and (Test-Path $UsersFile)) { $what = "add the file users to '$(Get-GroupLabel -Id $UsersGroup)' and $what" }
             if ($RemoveStale) { $what += " (also REMOVING devices no listed user uses)" }
             Write-Host "This will $what." -ForegroundColor Yellow
             if ((Read-Host "Type YES to confirm") -cne 'YES') { Write-Host "Cancelled."; break }
@@ -446,14 +476,12 @@ while ($true) {
             $Simulate = $true
         }
         '3' {
-            $v = (Read-Host "Users group name or ObjectId (Enter = keep, - = none)").Trim()
-            if ($v -eq '-') { $UsersGroup = "" } elseif ($v) { $UsersGroup = $v }
-            Save-MenuSettings
+            $v = Read-GroupId -Prompt "Users group ObjectId (Enter = keep, - = none)"
+            if ($null -ne $v) { $UsersGroup = $v; Save-MenuSettings }
         }
         '4' {
-            $v = (Read-Host "Devices group name or ObjectId (Enter = keep)").Trim()
-            if ($v) { $Group = $v }
-            Save-MenuSettings
+            $v = Read-GroupId -Prompt "Devices group ObjectId (Enter = keep)"
+            if ($v) { $Group = $v; Save-MenuSettings }
         }
         '5' {
             $v = (Read-Host "Include recent sign-ins? (Y/N, Enter = keep)").Trim()

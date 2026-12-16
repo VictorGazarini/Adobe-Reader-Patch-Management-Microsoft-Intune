@@ -24,8 +24,8 @@ Run the script without `-Group` to open a small menu:
 
 ```
 ==================== Adobe Acrobat - licensed devices ====================
-  Users group   : <users group>
-  Devices group : <devices group>
+  Users group   : <users group name> (<ObjectId>)
+  Devices group : <devices group name> (<ObjectId>)
   Users file    : 30 user(s) - ...\licensing\licensed-users.txt
   Sign-ins      : yes, last 30 days
   Remove stale  : no
@@ -41,27 +41,28 @@ Run the script without `-Group` to open a small menu:
 
 - Every step prints the elapsed time (`[hh:mm:ss] step`).
 - **Apply** asks for `YES`.
+- Groups are always set by **ObjectId**; the menu shows the name next to it.
 - Groups and options are remembered in `licensing\licensing.settings.json` (not versioned).
 
 ## Parameters
 
 ```powershell
 # review (users from a user group)
-.\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<licensed users group>" -Group "<licensed devices group>"
+.\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<users group ObjectId>" -Group "<devices group ObjectId>"
 
 # apply
-.\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<licensed users group>" -Group "<licensed devices group>" -Simulate $false
+.\licensing\Sync-AdobeLicensedDevices.ps1 -UsersGroup "<users group ObjectId>" -Group "<devices group ObjectId>" -Simulate $false
 
 # users from licensed-users.txt instead of a group
-.\licensing\Sync-AdobeLicensedDevices.ps1 -Group "<licensed devices group>"
+.\licensing\Sync-AdobeLicensedDevices.ps1 -Group "<devices group ObjectId>"
 ```
 
 The user group is only the **source**: it is never used as an exclusion. Intune does not evaluate user-to-device relationships, so a user group excluded from a device-group assignment may not be honored. The exclusion is always the **device** group this script builds.
 
 | Parameter | Default | |
 |---|---|---|
-| `-Group` | (required) | Name or ObjectId of an assigned, cloud-only device group |
-| `-UsersGroup` | `""` | Name or ObjectId of the user group with the licensed users (recommended) |
+| `-Group` | `""` (= menu) | ObjectId of an assigned, cloud-only device group |
+| `-UsersGroup` | `""` | ObjectId of the user group with the licensed users (recommended) |
 | `-UsersFile` | `licensed-users.txt` next to the script | Used only without `-UsersGroup` |
 | `-Simulate` | `$true` | `$false` changes the group |
 | `-IncludeLoggedOn` | `$true` | Also devices where the user signed in recently |

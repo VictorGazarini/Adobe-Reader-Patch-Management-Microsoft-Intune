@@ -13,10 +13,11 @@
            user@company.com   full UPN
            user               UPN prefix (matches "user@<any domain>") or mailNickname
            # comment          ignored
-    2. For each user, finds their Windows devices in Intune:
+    2. Reads the Windows devices of the tenant once and matches them locally:
          PrimaryUser  devices where the user is the primary user
          LoggedOn     devices where the user signed in within -LoggedOnDays
                       (the license follows the user, not the device)
+       Users without devices (guests included) are reported as NO DEVICE FOUND.
     3. Shows the Adobe products detected on each device (Acrobat x Reader) for review.
     4. Adds the devices to an ASSIGNED group (only the missing ones). With -RemoveStale,
        also removes members that no longer belong to any listed user.
@@ -302,34 +303,37 @@ function Invoke-LicensedSync {
         if ($LastLogon) { $devices[$k].LastLogon = $LastLogon }
     }
 
-    Write-Step "Looking up the devices of each user (primary user)..."
-    $devSel = "id,deviceName,azureADDeviceId,userPrincipalName,lastSyncDateTime,operatingSystem"
-    foreach ($u in $users.Values) {
-        $list = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/users/$($u.id)/managedDevices?`$select=$devSel" -Activity "Devices of $($u.userPrincipalName)")
-        foreach ($d in $list) { Add-Found -Dev $d -User $u -Source "PrimaryUser" }
-    }
-    Write-Host "Devices by primary user: $($devices.Count)"
-
+    # One pass over the Windows devices of the tenant, matched locally:
+    #   PrimaryUser = userId of the device | LoggedOn = usersLoggedOn within -LoggedOnDays
+    # (no per-user call: users without Intune devices, guests included, return 404 there)
+    $devSel = "id,deviceName,azureADDeviceId,userPrincipalName,userId,lastSyncDateTime,operatingSystem"
+    $limit  = (Get-Date).AddDays(-$LoggedOnDays)
+    $all    = $null
     if ($IncludeLoggedOn) {
-        # usersLoggedOn is only on the beta endpoint and cannot be filtered server-side:
-        # reads the Windows devices once (a few dozen pages) and matches locally
-        Write-Step "Reading recent sign-ins on Windows devices (usersLoggedOn, a few minutes on large tenants)..."
+        Write-Step "Reading the Windows devices with primary user and recent sign-ins (a few minutes on large tenants)..."
         try {
-            $limit = (Get-Date).AddDays(-$LoggedOnDays)
-            $uri = "https://graph.microsoft.com/beta/deviceManagement/managedDevices?`$filter=operatingSystem eq 'Windows'&`$select=$devSel,usersLoggedOn&`$top=1000"
-            foreach ($d in (Invoke-GraphPaged -Uri $uri -Activity "Windows devices (sign-ins)")) {
-                foreach ($l in @($d.usersLoggedOn)) {
-                    if (-not $l -or -not $users.ContainsKey("$($l.userId)")) { continue }
-                    $when = $null; try { $when = [datetime]$l.lastLogOnDateTime } catch { }
-                    if ($when -and $when -lt $limit) { continue }
-                    Add-Found -Dev $d -User $users["$($l.userId)"] -Source "LoggedOn" -LastLogon $when
-                }
-            }
-            Write-Host "Devices including recent sign-ins: $($devices.Count)"
+            $all = @(Invoke-GraphPaged -Activity "Windows devices" -Uri "https://graph.microsoft.com/beta/deviceManagement/managedDevices?`$filter=operatingSystem eq 'Windows'&`$select=$devSel,usersLoggedOn&`$top=1000")
         } catch {
             Write-Host "Unable to read usersLoggedOn ($($_.Exception.Message)). Using primary user only." -ForegroundColor Yellow
         }
     }
+    if ($null -eq $all) {
+        Write-Step "Reading the Windows devices with primary user..."
+        $all = @(Invoke-GraphPaged -Activity "Windows devices" -Uri "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?`$filter=operatingSystem eq 'Windows'&`$select=$devSel&`$top=1000")
+    }
+    Write-Host ("Windows devices read: {0:N0}" -f $all.Count)
+
+    foreach ($d in $all) {
+        $primary = "$($d.userId)"
+        if ($primary -and $users.ContainsKey($primary)) { Add-Found -Dev $d -User $users[$primary] -Source "PrimaryUser" }
+        foreach ($l in @($d.usersLoggedOn)) {
+            if (-not $l -or -not $users.ContainsKey("$($l.userId)")) { continue }
+            $when = $null; try { $when = [datetime]$l.lastLogOnDateTime } catch { }
+            if ($when -and $when -lt $limit) { continue }
+            Add-Found -Dev $d -User $users["$($l.userId)"] -Source "LoggedOn" -LastLogon $when
+        }
+    }
+    Write-Host "Devices of licensed users: $($devices.Count)" -ForegroundColor Green
 
     # licensed users with no device found are NOT protected: report them
     $covered = @{}
@@ -349,8 +353,12 @@ function Invoke-LicensedSync {
         $d = $devices[$k].Device
         Write-Progress -Activity "Checking devices" -Status "$i of $($devices.Count): $($d.deviceName)" -PercentComplete ([int]($i / [Math]::Max($devices.Count, 1) * 100))
         if ($d.azureADDeviceId -and $d.azureADDeviceId -ne '00000000-0000-0000-0000-000000000000') {
-            $e = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/devices?`$filter=deviceId eq '$($d.azureADDeviceId)'&`$select=id")
-            if ($e.Count -ge 1) { $entraIds[$k] = $e[0].id }
+            try {
+                $e = @(Invoke-GraphPaged -Uri "https://graph.microsoft.com/v1.0/devices?`$filter=deviceId eq '$($d.azureADDeviceId)'&`$select=id")
+                if ($e.Count -ge 1) { $entraIds[$k] = $e[0].id }
+            } catch {
+                Write-Host "  Unable to read the Entra object of $($d.deviceName): $($_.Exception.Message)" -ForegroundColor Yellow
+            }
         }
         $apps = ""
         try {

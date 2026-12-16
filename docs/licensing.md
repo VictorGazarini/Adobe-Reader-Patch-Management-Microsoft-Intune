@@ -24,6 +24,7 @@ Run the script without `-Group` to open a small menu:
 
 ```
 ==================== Adobe Acrobat - licensed devices ====================
+  Account       : admin@contoso.com | tenant <tenant ID>
   Users group   : <users group name> (<ObjectId>)
   Devices group : <devices group name> (<ObjectId>)
   Users file    : 30 user(s) - ...\licensing\licensed-users.txt
@@ -36,12 +37,15 @@ Run the script without `-Group` to open a small menu:
 [4] Set the devices group
 [5] Options (sign-ins, days, remove stale)
 [6] Open the last CSV
+[7] Switch account / tenant
 [0] Exit
 ```
 
 - Every step prints the elapsed time (`[hh:mm:ss] step`).
 - **Apply** asks for `YES`.
 - Groups are always set by **ObjectId**; the menu shows the name next to it.
+- **[7]** signs out and opens the account picker; optionally type a tenant ID or domain. Groups are saved **per tenant** (an ObjectId only exists in one tenant), so switching back restores them. `-TenantId` does the same on the command line.
+- Devices are only found in the tenant you are connected to. A device managed by another tenant is not reached by this tenant's full package either; protect it with the groups and the full package of that tenant.
 - Groups and options are remembered in `licensing\licensing.settings.json` (not versioned).
 
 ## Parameters
@@ -68,6 +72,7 @@ The user group is only the **source**: it is never used as an exclusion. Intune 
 | `-IncludeLoggedOn` | `$true` | Also devices where the user signed in recently |
 | `-LoggedOnDays` | `30` | |
 | `-RemoveStale` | `$false` | Removes members that no listed user uses anymore |
+| `-TenantId` | `""` | Tenant ID or domain to sign in to (`""` = the account chosen at sign-in) |
 
 ## Use the group
 

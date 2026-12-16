@@ -52,7 +52,8 @@ param(
     [bool]$IncludeLoggedOn = $true,          # $true = also devices where the user signed in recently
     [int]$LoggedOnDays    = 30,
     [bool]$RemoveStale    = $false,          # $true = remove members that no listed user uses anymore
-    [string]$OutputFolder = ""               # "" = <project>\reports\<yyyy-MM-dd>
+    [string]$OutputFolder = "",              # "" = <project>\reports\<yyyy-MM-dd>
+    [string]$TenantId     = ""               # tenant ID or domain ("" = the account chosen at sign-in)
 )
 
 $ErrorActionPreference = "Stop"
@@ -197,12 +198,24 @@ function Resolve-LicensedUser {
 #  Sync (one run with the current values of the parameters)
 # =====================================================================
 function Connect-LicensingGraph {
-    param([switch]$Write)
+    # -Force: signs out first, so the account picker shows up (another account / tenant)
+    param([switch]$Write, [switch]$Force)
     $scopes = @("User.Read.All", "DeviceManagementManagedDevices.Read.All", "Device.Read.All",
                 $(if ($Write) { "GroupMember.ReadWrite.All" } else { "GroupMember.Read.All" }))
     $ctx = Get-MgContext
-    if (-not $ctx -or @($scopes | Where-Object { $ctx.Scopes -notcontains $_ })) { Connect-MgGraph -Scopes $scopes -NoWelcome }
-    Write-Host "Connected to Graph as $((Get-MgContext).Account)" -ForegroundColor Green
+    $otherTenant = $ctx -and $script:TenantId -and (Test-GroupId $script:TenantId) -and ($ctx.TenantId -ne $script:TenantId)
+    if ($Force -or $otherTenant) {
+        try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch { }
+        $ctx = $null
+    }
+    if (-not $ctx -or @($scopes | Where-Object { $ctx.Scopes -notcontains $_ })) {
+        $p = @{ Scopes = $scopes; NoWelcome = $true }
+        if ($script:TenantId) { $p.TenantId = $script:TenantId }
+        Connect-MgGraph @p
+    }
+    $ctx = Get-MgContext
+    $script:TenantId = "$($ctx.TenantId)"       # keep the GUID, even if a domain was typed
+    Write-Host "Connected to Graph as $($ctx.Account) (tenant $($ctx.TenantId))" -ForegroundColor Green
 }
 
 function Invoke-LicensedSync {
@@ -447,21 +460,49 @@ if ($Group) {
     return
 }
 
+# Settings: options are global; groups are kept PER TENANT (an ObjectId only exists in one tenant)
 $settingsPath = Join-Path $PSScriptRoot "licensing.settings.json"
-function Save-MenuSettings {
-    @{ UsersGroup = $script:UsersGroup; Group = $script:Group; IncludeLoggedOn = $script:IncludeLoggedOn
-       LoggedOnDays = $script:LoggedOnDays; RemoveStale = $script:RemoveStale } |
-        ConvertTo-Json | Set-Content -Path $settingsPath -Encoding UTF8
-}
+$script:TenantGroups = @{}
+$legacyGroups = $null
 if (Test-Path $settingsPath) {
     try {
         $saved = Get-Content -Path $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not $UsersGroup -and (Test-GroupId "$($saved.UsersGroup)")) { $UsersGroup = $saved.UsersGroup }
-        if (-not $Group -and (Test-GroupId "$($saved.Group)"))           { $Group = $saved.Group }
-        if ($null -ne $saved.IncludeLoggedOn)        { $IncludeLoggedOn = [bool]$saved.IncludeLoggedOn }
-        if ($saved.LoggedOnDays)                     { $LoggedOnDays = [int]$saved.LoggedOnDays }
-        if ($null -ne $saved.RemoveStale)            { $RemoveStale = [bool]$saved.RemoveStale }
+        if ($null -ne $saved.IncludeLoggedOn) { $IncludeLoggedOn = [bool]$saved.IncludeLoggedOn }
+        if ($saved.LoggedOnDays)              { $LoggedOnDays = [int]$saved.LoggedOnDays }
+        if ($null -ne $saved.RemoveStale)     { $RemoveStale = [bool]$saved.RemoveStale }
+        if (-not $TenantId -and $saved.LastTenant) { $TenantId = "$($saved.LastTenant)" }
+        if ($saved.Tenants) {
+            foreach ($t in $saved.Tenants.PSObject.Properties) {
+                $script:TenantGroups[$t.Name] = @{ UsersGroup = "$($t.Value.UsersGroup)"; Group = "$($t.Value.Group)" }
+            }
+        } elseif ((Test-GroupId "$($saved.UsersGroup)") -or (Test-GroupId "$($saved.Group)")) {
+            # previous format (no tenant): applied to the first tenant connected
+            $legacyGroups = @{ UsersGroup = "$($saved.UsersGroup)"; Group = "$($saved.Group)" }
+        }
     } catch { Write-Host "Unable to read $settingsPath - starting with defaults." -ForegroundColor Yellow }
+}
+
+function Save-MenuSettings {
+    if ($script:TenantId) {
+        $script:TenantGroups[$script:TenantId] = @{ UsersGroup = $script:UsersGroup; Group = $script:Group }
+    }
+    @{
+        IncludeLoggedOn = $script:IncludeLoggedOn; LoggedOnDays = $script:LoggedOnDays; RemoveStale = $script:RemoveStale
+        LastTenant      = $script:TenantId
+        Tenants         = $script:TenantGroups
+    } | ConvertTo-Json -Depth 4 | Set-Content -Path $settingsPath -Encoding UTF8
+}
+
+function Use-TenantGroups {
+    # loads the groups saved for the connected tenant (parameters given on the command line win)
+    param([switch]$Reset)
+    $g = $script:TenantGroups[$script:TenantId]
+    if (-not $g -and $legacyGroups) { $g = $legacyGroups; $script:legacyGroups = $null }
+    if ($Reset) { $script:UsersGroup = ""; $script:Group = "" }
+    if ($g) {
+        if (-not $script:UsersGroup -and (Test-GroupId $g.UsersGroup)) { $script:UsersGroup = $g.UsersGroup }
+        if (-not $script:Group -and (Test-GroupId $g.Group))           { $script:Group = $g.Group }
+    }
 }
 
 # group names shown next to the ObjectId
@@ -492,7 +533,11 @@ function Read-GroupId {
     }
 }
 
-try { Connect-LicensingGraph } catch { Write-Host "Unable to connect to Graph: $($_.Exception.Message)" -ForegroundColor Red }
+try {
+    Connect-LicensingGraph
+    Use-TenantGroups
+    Save-MenuSettings
+} catch { Write-Host "Unable to connect to Graph: $($_.Exception.Message)" -ForegroundColor Red }
 
 while ($true) {
     $fileInfo = if (Test-Path $UsersFile) {
@@ -502,6 +547,8 @@ while ($true) {
 
     Write-Host ""
     Write-Host "==================== Adobe Acrobat - licensed devices ====================" -ForegroundColor Cyan
+    $ctx = Get-MgContext
+    Write-Host ("  Account       : {0}" -f $(if ($ctx) { "$($ctx.Account) | tenant $($ctx.TenantId)" } else { "(not connected - option 7)" }))
     Write-Host ("  Users group   : {0}" -f (Get-GroupLabel -Id $UsersGroup -Empty "(not set - file only)"))
     Write-Host ("  Devices group : {0}" -f (Get-GroupLabel -Id $Group -Empty "(not set)"))
     Write-Host ("  Users file    : {0}" -f $fileInfo)
@@ -514,6 +561,7 @@ while ($true) {
     Write-Host "[4] Set the devices group"
     Write-Host "[5] Options (sign-ins, days, remove stale)"
     Write-Host "[6] Open the last CSV"
+    Write-Host "[7] Switch account / tenant"
     Write-Host "[0] Exit"
     $op = Read-Host "Option"
 
@@ -554,6 +602,17 @@ while ($true) {
         '6' {
             if ($script:LastCsv -and (Test-Path $script:LastCsv)) { Invoke-Item $script:LastCsv }
             else { Write-Host "No CSV generated in this session yet." -ForegroundColor Yellow }
+        }
+        '7' {
+            Write-Host "Tenant ID or domain (e.g. contoso.onmicrosoft.com). Enter = choose at sign-in." -ForegroundColor DarkGray
+            $v = (Read-Host "Tenant").Trim()
+            $script:TenantId = $v
+            try {
+                Connect-LicensingGraph -Force
+                Use-TenantGroups -Reset
+                Save-MenuSettings
+                if (-not $Group) { Write-Host "No groups saved for this tenant: set them with options 3 and 4." -ForegroundColor Yellow }
+            } catch { Write-Host "Unable to connect: $($_.Exception.Message)" -ForegroundColor Red }
         }
         '0' { return }
         default { Write-Host "Invalid option." -ForegroundColor Yellow }

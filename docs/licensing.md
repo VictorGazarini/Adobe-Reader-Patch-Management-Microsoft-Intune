@@ -44,7 +44,7 @@ Run the script without `-Group` to open a small menu:
 - Every step prints the elapsed time (`[hh:mm:ss] step`).
 - **Apply** asks for `YES`.
 - Groups are always set by **ObjectId**; the menu shows the name next to it.
-- **[7]** signs out and opens the account picker; optionally type a tenant ID or domain. Groups are saved **per tenant** (an ObjectId only exists in one tenant), so switching back restores them. `-TenantId` does the same on the command line.
+- **[7]** signs out and opens the account picker; optionally type a tenant ID or domain. Groups are saved **per signed-in account + tenant** (an ObjectId only exists in one tenant), so switching back restores them. The profile key in the file is a SHA-256 hash of `account|tenant`: neither the account nor the tenant ID is stored in plain text. `-TenantId` does the same on the command line.
 - Devices are only found in the tenant you are connected to. A device managed by another tenant is not reached by this tenant's full package either; protect it with the groups and the full package of that tenant.
 - Groups and options are remembered in `licensing\licensing.settings.json` (not versioned).
 

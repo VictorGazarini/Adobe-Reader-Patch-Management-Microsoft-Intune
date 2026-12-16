@@ -462,8 +462,21 @@ if ($Group) {
     return
 }
 
-# Settings: options are global; groups are kept PER TENANT (an ObjectId only exists in one tenant)
+# Settings (local file, not versioned):
+#   options       global
+#   groups        per signed-in ACCOUNT + TENANT (an ObjectId only exists in one tenant)
+#   profile key   SHA-256 of "account|tenant": neither the account nor the tenant ID is
+#                 written in plain text
 $settingsPath = Join-Path $PSScriptRoot "licensing.settings.json"
+function Get-ProfileKey {
+    $ctx = Get-MgContext
+    if (-not $ctx) { return $null }
+    $text  = ("{0}|{1}" -f $ctx.Account, $ctx.TenantId).ToLowerInvariant()
+    $sha   = [System.Security.Cryptography.SHA256]::Create()
+    try   { $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text)) }
+    finally { $sha.Dispose() }
+    (($bytes | ForEach-Object { $_.ToString("x2") }) -join "").Substring(0, 16)
+}
 $script:TenantGroups = @{}
 $legacyGroups = $null
 if (Test-Path $settingsPath) {
@@ -472,32 +485,37 @@ if (Test-Path $settingsPath) {
         if ($null -ne $saved.IncludeLoggedOn) { $IncludeLoggedOn = [bool]$saved.IncludeLoggedOn }
         if ($saved.LoggedOnDays)              { $LoggedOnDays = [int]$saved.LoggedOnDays }
         if ($null -ne $saved.RemoveStale)     { $RemoveStale = [bool]$saved.RemoveStale }
-        if ($saved.Tenants) {
-            foreach ($t in $saved.Tenants.PSObject.Properties) {
+        if ($saved.Profiles) {
+            foreach ($t in $saved.Profiles.PSObject.Properties) {
                 $script:TenantGroups[$t.Name] = @{ UsersGroup = "$($t.Value.UsersGroup)"; Group = "$($t.Value.Group)" }
             }
+        } elseif ($saved.Tenants) {
+            # previous format (per tenant ID, in plain text): applied to the first account signed in
+            $first = @($saved.Tenants.PSObject.Properties)[0]
+            if ($first) { $legacyGroups = @{ UsersGroup = "$($first.Value.UsersGroup)"; Group = "$($first.Value.Group)" } }
         } elseif ((Test-GroupId "$($saved.UsersGroup)") -or (Test-GroupId "$($saved.Group)")) {
-            # previous format (no tenant): applied to the first tenant connected
+            # first format (no tenant): applied to the first account signed in
             $legacyGroups = @{ UsersGroup = "$($saved.UsersGroup)"; Group = "$($saved.Group)" }
         }
     } catch { Write-Host "Unable to read $settingsPath - starting with defaults." -ForegroundColor Yellow }
 }
 
 function Save-MenuSettings {
-    if ($script:TenantId) {
-        $script:TenantGroups[$script:TenantId] = @{ UsersGroup = $script:UsersGroup; Group = $script:Group }
+    $key = Get-ProfileKey
+    if ($key) {
+        $script:TenantGroups[$key] = @{ UsersGroup = $script:UsersGroup; Group = $script:Group }
     }
     @{
         IncludeLoggedOn = $script:IncludeLoggedOn; LoggedOnDays = $script:LoggedOnDays; RemoveStale = $script:RemoveStale
-        LastTenant      = $script:TenantId
-        Tenants         = $script:TenantGroups
+        Profiles        = $script:TenantGroups
     } | ConvertTo-Json -Depth 4 | Set-Content -Path $settingsPath -Encoding UTF8
 }
 
 function Use-TenantGroups {
     # loads the groups saved for the connected tenant (parameters given on the command line win)
     param([switch]$Reset)
-    $g = $script:TenantGroups[$script:TenantId]
+    $key = Get-ProfileKey
+    $g = if ($key) { $script:TenantGroups[$key] } else { $null }
     if (-not $g -and $legacyGroups) { $g = $legacyGroups; $script:legacyGroups = $null }
     if ($Reset) { $script:UsersGroup = ""; $script:Group = "" }
     if ($g) {
